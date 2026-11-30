@@ -11,6 +11,7 @@
 - Developer utilities (JSON, Base64, regex, PII scrub, hashing, etc.)
 - AI tools (AI image, background removal, upscale, OCR, embeddings, local AI chat)
 - Workflows (visual DAG builder)
+- Text to Paper (markdown to paginated paper: headings, lists, quotes, callouts, code, tables, stat cards, progress, charts, timelines, pull quotes, footnotes, images)
 
 ## Key facts
 - All processing happens locally via WebAssembly (FFmpeg.wasm, Tesseract.js, ONNX Runtime Web, WebLLM).
@@ -19,5 +20,6 @@
 - Live: https://biltonbb.github.io/NuVerter/
 
 ## For AI agents
-- The app is a single-page app; routes are hash-based (#converter, #aichat, etc.).
+- The app is a single-page app; routes are hash-based (#converter, #aichat, #utilities, etc.).
+- Text to Paper lives under Utilities -> Text to paper and supports markdown plus visual blocks.
 - No backend required; optional /api/* proxies for AI image search.
