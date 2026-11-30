@@ -11783,7 +11783,7 @@ function workflowView() {
       <span class="wf-stat${errorCount ? ' is-error' : ''}">${icon('triangle-alert')}<b>${errorCount}</b> errors</span>
       <span class="wf-stat">${icon('clock-3')}<b>${data.nodes.reduce((s, n) => s + (Number(n.ms) || 0), 0) ? wfTime(data.nodes.reduce((s, n) => s + (Number(n.ms) || 0), 0)) : '0s'}</b> total</span>
     </div>
-    <div class="tool-grid wf-layout">
+    <div class="wf-layout">
       <section class="area-drop wf-left">
         <div class="stage-card">
           <div class="stage-head"><div class="stage-head-copy"><strong>Sources</strong><span>${sources.length ? sources.length + ' file' + (sources.length === 1 ? '' : 's') + ' loaded' : 'Add one or more files'}</span></div></div>
@@ -16227,14 +16227,45 @@ async function handleExtraAction(action, el) {
       }
       return true;
     }
+    case 'tp-clean-safe': {
+      const set = (k, v) => { const el = document.querySelector('[data-util="' + k + '"]'); if (el) el.checked = v; };
+      set('tp-clean-zerowidth', true); set('tp-clean-citations', true); set('tp-clean-unescape', true);
+      set('tp-clean-lists', true); set('tp-clean-wrapper', false); set('tp-clean-frontmatter', false);
+      set('tp-clean-preamble', false); set('tp-clean-trailer', false); set('tp-clean-aiboilerplate', false);
+      set('tp-clean-collapse', true);
+      try { tpSaveConfig(tpReadConfig()); } catch {}
+      toast('Safe defaults', 'Conservative cleanup passes enabled.', 'success');
+      return true;
+    }
+    case 'tp-clean-aggressive': {
+      const set = (k, v) => { const el = document.querySelector('[data-util="' + k + '"]'); if (el) el.checked = v; };
+      ['tp-clean-zerowidth','tp-clean-citations','tp-clean-unescape','tp-clean-lists','tp-clean-wrapper',
+       'tp-clean-frontmatter','tp-clean-preamble','tp-clean-trailer','tp-clean-aiboilerplate','tp-clean-collapse','tp-clean-emdash','tp-clean-smartquotes']
+        .forEach((k) => set(k, true));
+      try { tpSaveConfig(tpReadConfig()); } catch {}
+      toast('Aggressive defaults', 'All cleanup passes enabled.', 'success');
+      return true;
+    }
     case 'tp-clean-now': {
       const ta = document.querySelector('[data-util="tp-text"]');
-      const modeEl = document.querySelector('[data-util="tp-aiclean"]');
-      const mode = modeEl ? modeEl.value : 'safe';
       if (!ta) return true;
-      if (mode === 'off') { toast('Cleanup off', 'Choose Safe or Aggressive first.', 'info'); return true; }
-      const result = tpCleanAiText(ta.value, mode);
-      if (result.text === ta.value) { toast('Already clean', 'No AI formatting traces found.', 'success'); return true; }
+      const opts = {
+        zerowidth: (document.querySelector('[data-util="tp-clean-zerowidth"]')?.checked) ?? true,
+        citations: (document.querySelector('[data-util="tp-clean-citations"]')?.checked) ?? true,
+        unescape: (document.querySelector('[data-util="tp-clean-unescape"]')?.checked) ?? true,
+        lists: (document.querySelector('[data-util="tp-clean-lists"]')?.checked) ?? true,
+        wrapper: (document.querySelector('[data-util="tp-clean-wrapper"]')?.checked) ?? false,
+        frontmatter: (document.querySelector('[data-util="tp-clean-frontmatter"]')?.checked) ?? false,
+        preamble: (document.querySelector('[data-util="tp-clean-preamble"]')?.checked) ?? false,
+        trailer: (document.querySelector('[data-util="tp-clean-trailer"]')?.checked) ?? false,
+        aiboilerplate: (document.querySelector('[data-util="tp-clean-aiboilerplate"]')?.checked) ?? false,
+        collapse: (document.querySelector('[data-util="tp-clean-collapse"]')?.checked) ?? true,
+        emdash: (document.querySelector('[data-util="tp-clean-emdash"]')?.checked) ?? false,
+        smartquotes: (document.querySelector('[data-util="tp-clean-smartquotes"]')?.checked) ?? false
+      };
+      if (!Object.values(opts).some(Boolean)) { toast('Nothing selected', 'Enable at least one cleanup pass.', 'info'); return true; }
+      const result = tpCleanAiText(ta.value, opts);
+      if (result.text === ta.value) { toast('Already clean', 'No selected AI formatting traces found.', 'success'); return true; }
       ta.value = result.text;
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       tpSaveDraft(ta.value);
@@ -18096,7 +18127,9 @@ const TP_CONFIG_KEYS = [
   'tp-accent', 'tp-linkcolor', 'tp-hlcolor', 'tp-watermark',
   'tp-md', 'tp-hstyle', 'tp-hscale', 'tp-divider', 'tp-tablestyle', 'tp-tabledense',
   'tp-tablecolor', 'tp-calloutstyle', 'tp-dropcap', 'tp-bullet', 'tp-numsuffix',
-  'tp-aiclean', 'tp-scale', 'tp-filename', 'tp-autorender'
+  'tp-clean-citations', 'tp-clean-zerowidth', 'tp-clean-unescape', 'tp-clean-lists',
+  'tp-clean-wrapper', 'tp-clean-frontmatter', 'tp-clean-preamble', 'tp-clean-trailer',
+  'tp-clean-aiboilerplate', 'tp-clean-collapse', 'tp-clean-emdash', 'tp-clean-smartquotes', 'tp-scale', 'tp-filename', 'tp-autorender'
 ];
 
 const TP_PRESETS = {
@@ -18169,6 +18202,17 @@ function tpLoadImage(src) {
     img.onerror = () => reject(new Error('image failed'));
     img.src = src;
   });
+}
+
+function tpRoundRect(ctx, x, y, w, h, r) {
+  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
 }
 
 function tpHexA(hex, alpha) {
@@ -18273,9 +18317,15 @@ function tpBindTextPaper() {
 
 // Normalise the little formatting tells that chat assistants leave behind:
 // "1/. item", escaped markdown, zero-width characters, citation hooks, etc.
-function tpCleanAiText(input, mode = 'safe') {
+function tpCleanAiText(input, opts) {
+  const o = Object.assign({
+    zerowidth: true, citations: true, unescape: true, lists: true,
+    wrapper: false, frontmatter: false, preamble: false, trailer: false,
+    aiboilerplate: false, collapse: true,
+    emdash: false, smartquotes: false
+  }, opts || {});
   const src = String(input ?? '');
-  if (mode === 'off') return { text: src, changes: 0 };
+  if (!Object.values(o).some(Boolean)) return { text: src, changes: 0 };
   let t = src;
   let changes = 0;
   const sub = (re, replacement) => {
@@ -18283,32 +18333,45 @@ function tpCleanAiText(input, mode = 'safe') {
     if (next !== t) { changes++; t = next; }
   };
 
-  sub(/\r\n?/g, '\n');
-  sub(/[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, '');
-  sub(/[\uE000-\uF8FF]/g, '');
-  sub(/\u00A0/g, ' ');
-  sub(/\u2028|\u2029/g, '\n');
-  sub(/【[^】]{0,120}】/g, '');
-  sub(/\bciteturn\d+(?:search|news|view)\d+\b/gi, '');
-  sub(/\\([\\`*_{}\[\]()#+\-.!|>~=])/g, '$1');
+  if (o.zerowidth) {
+    sub(/\r\n?/g, '\n');
+    sub(/[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, '');
+    sub(/[\uE000-\uF8FF]/g, '');
+    sub(/\u00A0/g, ' ');
+    sub(/\u2028|\u2029/g, '\n');
+  }
+  if (o.citations) {
+    sub(/【[^】]{0,120}】/g, '');
+    sub(/\bciteturn\d+(?:search|news|view)\d+\b/gi, '');
+  }
+  if (o.unescape) sub(/\\([\\`*_{}\[\]()#+\-.!|>~=])/g, '$1');
+  if (o.emdash) sub(/[\u2014\u2013]/g, '-');
+  if (o.smartquotes) { sub(/[\u2018\u2019]/g, "'"); sub(/[\u201C\u201D]/g, '"'); }
 
-  const normalised = t.split('\n').map((line) => {
-    let out = line.replace(/^([ \t]*)[•●▪◦‣∙·]\s+/, '$1- ');
-    out = out.replace(/^([ \t]*)(\d{1,3})\s*\/\s*\.?\s+(?=\S)/, '$1$2. ');
-    out = out.replace(/^([ \t]*)(\d{1,3})[、]\s*/, '$1$2. ');
-    return out;
-  }).join('\n');
-  if (normalised !== t) { changes++; t = normalised; }
+  if (o.lists) {
+    const normalised = t.split('\n').map((line) => {
+      let out = line.replace(/^([ \t]*)[•●▪◦‣∙·]\s+/, '$1- ');
+      out = out.replace(/^([ \t]*)(\d{1,3})\s*\/\s*\.?\s+(?=\S)/, '$1$2. ');
+      out = out.replace(/^([ \t]*)(\d{1,3})[、]\s*/, '$1$2. ');
+      return out;
+    }).join('\n');
+    if (normalised !== t) { changes++; t = normalised; }
+  }
 
-  sub(/[ \t]+$/gm, '');
-  sub(/\n{3,}/g, '\n\n');
+  if (o.collapse) {
+    sub(/[ \t]+$/gm, '');
+    sub(/\n{3,}/g, '\n\n');
+  }
 
-  if (mode === 'aggressive') {
+  if (o.wrapper) {
     const fenced = t.match(/^\s*```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$/i);
     if (fenced) { t = fenced[1]; changes++; }
+  }
+  if (o.frontmatter) {
     const frontMatter = t.match(/^---\s*\n[\s\S]*?\n---\s*\n/);
     if (frontMatter) { t = t.slice(frontMatter[0].length); changes++; }
-
+  }
+  if (o.preamble) {
     const lines = t.split('\n');
     let first = 0;
     while (first < lines.length && !lines[first].trim()) first++;
@@ -18324,34 +18387,26 @@ function tpCleanAiText(input, mode = 'safe') {
         changes++;
       }
     }
-
+  }
+  if (o.trailer) {
     const tail = t.split('\n');
     for (let i = tail.length - 1; i >= Math.max(0, tail.length - 8); i--) {
       const line = tail[i].trim();
       if (!line) continue;
-      if (line.length <= 260 && /^(let me know|i hope this helps|hope this helps|feel free to ask|would you like me to|if you'?d like|happy to help|as an ai|i'?m an ai|i cannot)\b/i.test(line)) {
+      if (line.length <= 260 && /^(let me know|i hope this helps|hope this helps|feel free to ask|would you like me to|if you'?d like|happy to help|as an ai|i'?m an ai|i cannot|search[!?.]*|thanks for (reading|asking))\b/i.test(line)) {
         tail.splice(i, 1);
         changes++;
       } else break;
     }
     t = tail.join('\n');
+  }
+  if (o.aiboilerplate) {
     const withoutAiBoilerplate = t.split('\n').filter((line) => !/^[ \t]*as an ai (?:language )?model\b/i.test(line)).join('\n');
     if (withoutAiBoilerplate !== t) { t = withoutAiBoilerplate; changes++; }
-    t = t.replace(/\n{3,}/g, '\n\n').trim();
   }
+  if (o.collapse) t = t.replace(/\n{3,}/g, '\n\n').trimEnd();
 
   return { text: t, changes };
-}
-
-function tpRoundRect(ctx, x, y, w, h, r) {
-  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
-  ctx.beginPath();
-  ctx.moveTo(x + rr, y);
-  ctx.arcTo(x + w, y, x + w, y + h, rr);
-  ctx.arcTo(x + w, y + h, x, y + h, rr);
-  ctx.arcTo(x, y + h, x, y, rr);
-  ctx.arcTo(x, y, x + w, y, rr);
-  ctx.closePath();
 }
 
 function tpSplitCells(line) {
@@ -18676,8 +18731,19 @@ async function utilTextPaper() {
   tpSaveConfig(tpReadConfig());
   tpSaveDraft(rawText);
 
-  const cleanMode = val('tp-aiclean', 'safe');
-  const cleaned = tpCleanAiText(rawText, cleanMode);
+  const cleanOpts = {
+    zerowidth: val('tp-clean-zerowidth', 'on') === 'on',
+    citations: val('tp-clean-citations', 'on') === 'on',
+    unescape: val('tp-clean-unescape', 'on') === 'on',
+    lists: val('tp-clean-lists', 'on') === 'on',
+    wrapper: val('tp-clean-wrapper', 'off') === 'on',
+    frontmatter: val('tp-clean-frontmatter', 'off') === 'on',
+    preamble: val('tp-clean-preamble', 'off') === 'on',
+    trailer: val('tp-clean-trailer', 'off') === 'on',
+    aiboilerplate: val('tp-clean-aiboilerplate', 'off') === 'on',
+    collapse: val('tp-clean-collapse', 'on') === 'on'
+  };
+  const cleaned = tpCleanAiText(rawText, cleanOpts);
   const text = cleaned.text;
 
   const sizeSel = val('tp-size', 'a4');
@@ -20009,7 +20075,7 @@ async function utilTextPaper() {
     + (pages.length > 1 ? ' — the PDF keeps them together, or grab any page as PNG.' : '.');
   exportBar.appendChild(note);
   out.insertBefore(exportBar, out.firstChild);
-  const cleanNote = cleaned.changes && cleanMode !== 'off' ? ' · cleaned ' + cleaned.changes + ' AI formatting trace' + (cleaned.changes === 1 ? '' : 's') : '';
+  const cleanNote = cleaned.changes ? ' · cleaned ' + cleaned.changes + ' AI formatting trace' + (cleaned.changes === 1 ? '' : 's') : '';
   toast('Paper ready', pages.length + ' page(s)' + cleanNote + '.', 'success');
 }
 
@@ -20208,11 +20274,27 @@ function utilTextPaperBody() {
         </div>
 
         <div class="tp-section">
-          <div class="tp-section-head"><div><strong>AI text cleanup</strong><p class="field-help" style="margin:2px 0 0">Removes the traces assistants leave behind: 1/. markers, escaped markdown, zero-width characters, citation tags, wrapper fences and boilerplate.</p></div></div>
-          <div class="tp-fields">
-            ${select('tp-aiclean', 'Cleanup level', [['off','Off'],['safe','Safe (default)'],['aggressive','Aggressive']], 'safe', true)}
+          <div class="tp-section-head"><div><strong>AI text cleanup</strong><p class="field-help" style="margin:2px 0 0">Choose exactly which assistant traces to remove. All selected passes also run during rendering.</p></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn btn-ghost btn-sm" data-action="tp-clean-safe">Safe defaults</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="tp-clean-aggressive">Aggressive defaults</button>
+            </div>
           </div>
-          <p class="field-help" style="margin:6px 0 0">Safe also applies during rendering. Use <span class="mono">Clean AI text</span> to preview it in the editor first.</p>
+          <div class="tp-clean-grid">
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-zerowidth" ${v('tp-clean-zerowidth','on')==='on'?'checked':''} /><span>Zero-width &amp; private-use chars</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-citations" ${v('tp-clean-citations','on')==='on'?'checked':''} /><span>Citation tags (【…】, citeturn)</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-unescape" ${v('tp-clean-unescape','on')==='on'?'checked':''} /><span>Unescape markdown (\*)</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-lists" ${v('tp-clean-lists','on')==='on'?'checked':''} /><span>Normalize list markers (1/., 1/, 1、, bullets)</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-wrapper" ${v('tp-clean-wrapper','off')==='on'?'checked':''} /><span>Strip code-fence wrapper</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-frontmatter" ${v('tp-clean-frontmatter','off')==='on'?'checked':''} /><span>Strip YAML front matter</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-preamble" ${v('tp-clean-preamble','off')==='on'?'checked':''} /><span>Remove leading assistant preamble</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-trailer" ${v('tp-clean-trailer','off')==='on'?'checked':''} /><span>Remove trailing assistant sign-off</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-aiboilerplate" ${v('tp-clean-aiboilerplate','off')==='on'?'checked':''} /><span>Remove "as an AI" lines</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-collapse" ${v('tp-clean-collapse','on')==='on'?'checked':''} /><span>Collapse excess blank lines</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-emdash" ${v('tp-clean-emdash','off')==='on'?'checked':''} /><span>Em dashes to hyphens</span></label>
+            <label class="tp-check"><input type="checkbox" data-util="tp-clean-smartquotes" ${v('tp-clean-smartquotes','off')==='on'?'checked':''} /><span>Smart quotes to straight</span></label>
+          </div>
+          <p class="field-help" style="margin:6px 0 0">Use <span class="mono">Clean AI text</span> to preview the result in the editor first.</p>
         </div>
 
         <div class="tp-section">
