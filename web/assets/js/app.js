@@ -11693,6 +11693,7 @@ function workflowNodeInspector(data) {
     </div>
     <p class="field-help" style="margin:0 0 8px">${esc(def.desc || '')}</p>
     ${fields.length ? `<div class="wf-insp-grid">${fields.map((f) => wfFieldHtml(f, cfg[f.key])).join('')}</div>` : '<p class="field-help" style="margin:0">No settings for this node.</p>'}
+    <div class="field" style="margin-top:8px"><div class="field-head"><span class="field-label">Note</span></div><textarea data-wfcfg="note" class="input" rows="2" style="width:100%" placeholder="Optional note">${esc(cfg.note || '')}</textarea></div>
     <div class="wf-insp-actions">
       <button class="btn btn-ghost btn-sm" data-action="wf-duplicate-node">${icon('copy')}Duplicate</button>
       <button class="btn btn-danger btn-sm" data-action="wf-delete-node">${icon('trash-2')}Delete</button>
@@ -11729,6 +11730,7 @@ function wfNodeCard(n, data) {
       <span class="wf-node-badge">${esc(def.cat)}</span>
       <span class="wf-node-ms">${status === 'running' ? 'running…' : n.ms ? wfTime(n.ms) : (n.error ? esc(n.error).slice(0, 22) : 'ready')}</span>
     </div>
+    ${n.config?.note ? `<div class="wf-node-note">${esc(n.config.note)}</div>` : ''}
     ${def.ins.length ? `<span class="wf-port wf-port-in" data-port-in="${n.id}" title="Input · ${esc(def.ins.join(' / '))}"></span>` : ''}
     ${def.outs.length ? `<span class="wf-port wf-port-out" data-port-out="${n.id}" title="Output · ${esc(def.outs.join(' / '))}"></span>` : ''}
   </div>`;
@@ -18371,11 +18373,11 @@ function tpSplitCells(line) {
 //   ::: stats
 //   Label | Value | Note
 //   :::
-const TP_DIRECTIVE_KINDS = ['stats', 'progress', 'chart', 'timeline', 'quote'];
+const TP_DIRECTIVE_KINDS = ['stats', 'progress', 'chart', 'timeline', 'quote', 'badges'];
 
 function tpParseDirectiveAt(styled, si) {
   const first = String(styled[si]?.text || '').trim();
-  const m = first.match(/^:::\s*(stats|progress|chart|timeline|quote|pullquote)\s*(.*)$/i);
+  const m = first.match(/^:::\s*(stats|progress|chart|timeline|quote|pullquote|badges)\s*(.*)$/i);
   if (!m) return null;
   const rawKind = m[1].toLowerCase();
   const kind = rawKind === 'pullquote' ? 'quote' : rawKind;
@@ -19186,6 +19188,30 @@ async function utilTextPaper() {
         return;
       }
 
+      if (it.kind === 'badges') {
+        const badges = rows.map((r) => r.join(' · ')).map((s) => s.trim()).filter(Boolean);
+        if (!badges.length) return;
+        const padX = Math.max(8, fontSize * 0.6);
+        const badgeH = Math.max(18, fontSize * 1.55);
+        const gap = Math.max(6, fontSize * 0.45);
+        const linesOfBadges = [];
+        let row = [], rowW = 0;
+        badges.forEach((b) => {
+          tmp.font = '600 ' + (fontSize * 0.78) + 'px ' + font;
+          const w = tmp.measureText(b).width + padX * 2;
+          if (row.length && rowW + w + gap > maxW) { linesOfBadges.push(row); row = []; rowW = 0; }
+          row.push(b); rowW += (row.length > 1 ? gap : 0) + w;
+        });
+        if (row.length) linesOfBadges.push(row);
+        const blockH = linesOfBadges.length * (badgeH + gap) - gap + pg;
+        pushTitle(fontSize * 1.4);
+        ensure(blockH);
+        ops.push({ type: 'badge-row', y, x: margin, w: maxW, badges: linesOfBadges, badgeH, padX, gap, color: accent });
+        y += blockH;
+        y += pg;
+        return;
+      }
+
       if (it.kind === 'quote') {
         let quoteText = '';
         let author = '';
@@ -19648,6 +19674,33 @@ async function utilTextPaper() {
         ctx.globalAlpha = 0.62;
         ctx.fillText(op.text, margin + maxW / 2, op.y);
         ctx.textAlign = 'left';
+        ctx.restore();
+        return;
+      }
+
+      if (op.type === 'badge-row') {
+        ctx.save();
+        ctx.textBaseline = 'middle';
+        let by = op.y;
+        op.badges.forEach((row) => {
+          let bx = op.x;
+          row.forEach((badge) => {
+            tmp.font = '600 ' + (fontSize * 0.78) + 'px ' + font;
+            const tw = tmp.measureText(badge).width;
+            const bw = tw + op.padX * 2;
+            tpRoundRect(ctx, bx, by, bw, op.badgeH, op.badgeH / 2);
+            ctx.fillStyle = tpHexA(op.color, darkPaper ? 0.22 : 0.12);
+            ctx.fill();
+            ctx.strokeStyle = tpHexA(op.color, 0.45);
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.font = '600 ' + (fontSize * 0.78) + 'px ' + font;
+            ctx.fillStyle = op.color;
+            ctx.fillText(badge, bx + op.padX, by + op.badgeH / 2);
+            bx += bw + op.gap;
+          });
+          by += op.badgeH + op.gap;
+        });
         ctx.restore();
         return;
       }

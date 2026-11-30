@@ -1122,6 +1122,7 @@
 .wf-node-badge { font-size: 8.5px; text-transform: uppercase; letter-spacing: .07em; font-weight: 700; color: var(--text-3); padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--wf-color, var(--accent)) 12%, transparent); }
 .wf-node-ms { font-size: 9px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wf-node.is-done .wf-node-ms { color: #10b981; }
+.wf-node-note { font-size: 9px; color: var(--text-3); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wf-node.is-error .wf-node-ms { color: #ef4444; }
 .wf-node.is-running .wf-node-ms { color: var(--accent); }
 .wf-port { position: absolute; width: 15px; height: 15px; border-radius: 50%; background: var(--surface); border: 2px solid var(--wf-color, var(--accent)); cursor: crosshair; touch-action: none; top: 50%; transform: translateY(-50%); transition: transform .12s, background .12s; }
