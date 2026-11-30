@@ -1018,7 +1018,7 @@
   }
 }
 /* Stage (canvas) with the node inspector rail pinned beside it. */
-.wf-stage { display: grid; gap: 12px; align-items: start; grid-template-areas: "main" "rail" "foot"; }
+.wf-stage { display: grid; gap: 12px; align-items: start; grid-template-columns: 1fr; grid-template-areas: "main" "rail" "foot"; }
 .wf-stage-main { grid-area: main; min-width: 0; }
 .wf-stage-rail { grid-area: rail; min-width: 0; }
 .wf-stage-foot { grid-area: foot; min-width: 0; }
