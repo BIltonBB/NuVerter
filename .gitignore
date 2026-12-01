@@ -31,6 +31,8 @@ test-results/
 
 # Rust/Tauri build
 tauri/src-tauri/target/
+# Machine-specific cargo target dir; never commit this (it also broke CI with a BOM)
+tauri/src-tauri/.cargo/config.toml
 
 # Updater signing keys are secret; keep them on the machine only
 tauri/src-tauri/.tauri/

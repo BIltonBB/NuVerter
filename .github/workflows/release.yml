@@ -19,6 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A developer's .cargo/config.toml points target-dir at D:\ and may carry a
+      # UTF-8 BOM, which tauri-action cannot parse. Never use it on CI.
+      - name: Drop machine-specific cargo config
+        shell: pwsh
+        run: |
+          $cfg = 'tauri/src-tauri/.cargo/config.toml'
+          if (Test-Path $cfg) { Remove-Item $cfg -Force; Write-Host "Removed $cfg" }
+
       - name: Sync version from tag
         shell: pwsh
         run: |
@@ -65,6 +73,10 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/tauri/src-tauri/target
     steps:
       - uses: actions/checkout@v4
+
+      - name: Drop machine-specific cargo config
+        shell: bash
+        run: rm -f tauri/src-tauri/.cargo/config.toml
 
       - name: Setup Node
         uses: actions/setup-node@v4

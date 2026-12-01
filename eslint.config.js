@@ -62,7 +62,8 @@ export default [
     languageOptions: {
       ecmaVersion: 2023,
       sourceType: 'module',
-      globals: { ...globals.node }
+      // Playwright specs run Node, but page.evaluate() callbacks run in the browser.
+      globals: { ...globals.node, ...globals.browser }
     },
     rules: {
       'no-undef': 'error',
