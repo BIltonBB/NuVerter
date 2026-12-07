@@ -893,7 +893,11 @@ function applyAppearance() {
   root.setProperty('--shadow-scale', String(shadowScale));
 
   // Backdrop blur --------------------------------------------------------
-  root.setProperty('--backdrop-blur', (Math.max(0, Math.min(24, Number(p.backdropBlur) || 0))) + 'px');
+  const backdropPx = Math.max(0, Math.min(24, Number(p.backdropBlur) || 0));
+  root.setProperty('--backdrop-blur', backdropPx + 'px');
+  // Only opt into a backdrop layer when the user actually asked for blur: even blur(0px)
+  // makes Chromium allocate and re-filter a composited layer per panel.
+  root.setProperty('--backdrop-filter', backdropPx > 0 ? 'blur(' + backdropPx + 'px)' : 'none');
 
   // Panel opacity --------------------------------------------------------
   root.setProperty('--panel-opacity', (Math.max(50, Math.min(100, Number(p.panelOpacity) || 100)) / 100).toFixed(2));
@@ -1517,6 +1521,32 @@ const Engine = {
     try { await this.ensure(); } catch {}
   },
 
+  // A loaded core keeps its WebAssembly heap (tens of MB) alive for the life of the tab.
+  // After a quiet minute, hand it back so idle memory drops to the shell; the next job
+  // loads it again in the background.
+  scheduleIdleRelease(delay = 60000) {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    if (!this.instance?.loaded) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.busy || this.loading) return;
+      this.release();
+    }, delay);
+  },
+
+  release() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    const instance = this.instance;
+    this.instance = null;
+    this.loading = null;
+    this.logs = [];
+    this.progress = 0;
+    try { instance?.terminate(); } catch {}
+    this.setStatus('idle');
+  },
+
   async run({ blob, inputName, outputName, args, mime, duration = 0, onProgress = null, onPhase = null, extraFiles = [] }) {
     if (this.busy) throw new Error('The engine is already processing a file.');
     this.busy = true;
@@ -1556,6 +1586,7 @@ const Engine = {
           await this.instance.deleteFile(outFile).catch(() => {});
         }
       } catch {}
+      this.scheduleIdleRelease();
     }
   },
 
@@ -1670,22 +1701,38 @@ const DB_NAME = 'NuVerter-local-v1';
 const DB_STORE = 'outputs';
 const DB_FILES_STORE = 'files';
 const DB_WORKFLOWS_STORE = 'workflows';
+const DB_BYTES_STORE = 'outputbytes';
 const MAX_HISTORY_ITEMS = 24;
 const MAX_HISTORY_BYTES = 320 * 1024 * 1024;
+// Only the newest few outputs keep an in-memory blob/object URL; anything older
+// is re-read from IndexedDB when the user previews or downloads it.
+const MAX_SESSION_BLOBS = 3;
 let dbPromise = null;
 
 function openDB() {
   if (!('indexedDB' in window)) return Promise.reject(new Error('IndexedDB unavailable'));
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 3);
+    const request = indexedDB.open(DB_NAME, 4);
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE, { keyPath: 'id' });
       if (!db.objectStoreNames.contains(DB_FILES_STORE)) db.createObjectStore(DB_FILES_STORE, { keyPath: 'key' });
       if (!db.objectStoreNames.contains(DB_WORKFLOWS_STORE)) db.createObjectStore(DB_WORKFLOWS_STORE, { keyPath: 'key' });
+      // v4: output bytes get their own store so history metadata can be listed
+      // without pulling every stored blob into memory. The upgrade itself only
+      // creates the store; records still holding an inline blob are moved
+      // across during the next history read, one record at a time.
+      if (!db.objectStoreNames.contains(DB_BYTES_STORE)) db.createObjectStore(DB_BYTES_STORE, { keyPath: 'id' });
     };
-    request.onsuccess = () => resolve(request.result);
+    // Never leave callers waiting forever: an older tab holding a connection
+    // blocks the upgrade, so fail loudly and let the browser retry next open.
+    request.onblocked = () => reject(new Error('Local storage is busy in another tab'));
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => { db.close(); dbPromise = null; };
+      resolve(db);
+    };
     request.onerror = () => reject(request.error || new Error('Could not open local storage'));
   });
   return dbPromise;
@@ -1701,11 +1748,54 @@ async function idbAll() {
   });
 }
 
+// Reads history metadata only. Legacy records that still carry an inline blob
+// are split here as they are visited, so no single step ever holds more than
+// one record's bytes in memory.
+async function idbHistoryMeta() {
+  const db = await openDB();
+  const records = [];
+  await new Promise((resolve) => {
+    const tx = db.transaction([DB_STORE, DB_BYTES_STORE], 'readwrite');
+    const bytes = tx.objectStore(DB_BYTES_STORE);
+    const cursorReq = tx.objectStore(DB_STORE).openCursor();
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (!cursor) return;
+      const record = cursor.value;
+      if (record && record.blob) {
+        bytes.put({ id: record.id, blob: record.blob });
+        const meta = { ...record };
+        delete meta.blob;
+        cursor.update(meta);
+        records.push(meta);
+      } else if (record) {
+        records.push(record);
+      }
+      cursor.continue();
+    };
+    tx.oncomplete = resolve;
+    tx.onerror = resolve;
+    tx.onabort = resolve;
+  });
+  return records;
+}
+
+async function idbRecordGet(id) {
+  const db = await openDB();
+  return new Promise((resolve) => {
+    const tx = db.transaction(DB_STORE, 'readonly');
+    const req = tx.objectStore(DB_STORE).get(id);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => resolve(null);
+  });
+}
+
 async function idbPut(record) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(DB_STORE, 'readwrite');
-    tx.objectStore(DB_STORE).put(record);
+    const { blob, ...meta } = record || {};
+    tx.objectStore(DB_STORE).put(meta);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -1726,9 +1816,74 @@ async function idbClear() {
   return new Promise((resolve) => {
     const tx = db.transaction(DB_STORE, 'readwrite');
     tx.objectStore(DB_STORE).clear();
+    try { tx.objectStore(DB_BYTES_STORE).clear(); } catch {}
     tx.oncomplete = () => resolve();
     tx.onerror = () => resolve();
   });
+}
+/* Output bytes live in their own store: listing history reads kilobytes of
+   metadata instead of every stored blob. Bytes come back only on demand. */
+async function idbBytesPut(id, blob) {
+  const db = await openDB();
+  return new Promise((resolve) => {
+    const tx = db.transaction(DB_BYTES_STORE, 'readwrite');
+    tx.objectStore(DB_BYTES_STORE).put({ id, blob });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+async function idbBytesGet(id) {
+  const db = await openDB();
+  return new Promise((resolve) => {
+    const tx = db.transaction(DB_BYTES_STORE, 'readonly');
+    const req = tx.objectStore(DB_BYTES_STORE).get(id);
+    req.onsuccess = () => resolve(req.result?.blob || null);
+    req.onerror = () => resolve(null);
+  });
+}
+async function idbBytesDelete(id) {
+  try {
+    const db = await openDB();
+    const tx = db.transaction(DB_BYTES_STORE, 'readwrite');
+    tx.objectStore(DB_BYTES_STORE).delete(id);
+  } catch {}
+}
+async function ensureRecordBlob(record) {
+  if (!record) return null;
+  if (record.blob) return record.blob;
+  try {
+    let blob = await idbBytesGet(record.id);
+    if (!blob) {
+      // Record written before the split (or by an older tab): adopt its blob
+      // into the bytes store and strip it from the metadata record.
+      const legacy = await idbRecordGet(record.id);
+      if (legacy && legacy.blob) {
+        blob = legacy.blob;
+        idbBytesPut(record.id, blob);
+        idbPut({ ...record, blob: null });
+      }
+    }
+    if (blob) record.blob = blob;
+  } catch {}
+  return record.blob || null;
+}
+function releaseRecordBlob(record) {
+  if (!record) return;
+  if (record.url) { URL.revokeObjectURL(record.url); record.url = ''; }
+  record.blob = null;
+}
+async function hydrateRecord(record) {
+  const blob = await ensureRecordBlob(record);
+  if (blob && !record.url) record.url = URL.createObjectURL(blob);
+  return record.url || '';
+}
+function releaseStaleHistoryBytes() {
+  let kept = 0;
+  for (const record of state.history) {
+    if (!record.blob && !record.url) continue;
+    kept += 1;
+    if (kept > MAX_SESSION_BLOBS) releaseRecordBlob(record);
+  }
 }
 async function idbFilePut(key, blob, name, type) {
   const db = await openDB();
@@ -1783,11 +1938,12 @@ async function idbWorkflowsSave(data) {
 
 async function loadHistory() {
   try {
-    const records = await idbAll();
+    const records = await idbHistoryMeta();
     records.sort((a, b) => b.createdAt - a.createdAt);
     state.history = records.slice(0, MAX_HISTORY_ITEMS).map((record) => ({
       ...record,
-      url: record.blob ? URL.createObjectURL(record.blob) : ''
+      url: '',
+      blob: null
     }));
     state.historyLoaded = true;
     const total = state.history.reduce((sum, item) => sum + (item.size || 0), 0);
@@ -1795,7 +1951,7 @@ async function loadHistory() {
       const keep = [];
       let bytes = 0;
       for (const item of state.history) {
-        if (bytes + item.size > MAX_HISTORY_BYTES) { idbDelete(item.id); URL.revokeObjectURL(item.url); continue; }
+        if (bytes + item.size > MAX_HISTORY_BYTES) { idbDelete(item.id); idbBytesDelete(item.id); continue; }
         bytes += item.size;
         keep.push(item);
       }
@@ -1824,13 +1980,16 @@ async function registerOutput({ tool, sourceName, blob, name, mime, sourceSize =
   record.url = URL.createObjectURL(blob);
   state.history.unshift(record);
   try { trackUsage(sourceSize || blob.size, tool); } catch {}
+  releaseStaleHistoryBytes();
   while (state.history.length > MAX_HISTORY_ITEMS) {
     const removed = state.history.pop();
-    URL.revokeObjectURL(removed.url);
+    releaseRecordBlob(removed);
+    idbBytesDelete(removed.id);
     idbDelete(removed.id);
   }
   try {
     await idbPut(record);
+    await idbBytesPut(record.id, blob);
   } catch {
     toast('Saved for this session', 'Local storage is full, so this result may not survive a reload.', 'info');
   }
@@ -3314,8 +3473,8 @@ async function loadDemoBatch() {
   }
 }
 
-function openOutputInTool(record, tool) {
-  if (!record) return;
+async function openOutputInTool(record, tool) {
+  if (!record || !(await hydrateRecord(record))) { toast('Result unavailable', 'This stored result could not be read back.', 'error'); return; }
   closeModal();
   if (tool === 'cropper') {
     const file = new File([record.blob], record.name, { type: record.mime });
@@ -3431,12 +3590,24 @@ function updateEngineUI() {
   });
 }
 
-function updateEngineProgress(value) {
-  const pct = Math.round(clamp(Number(value) || 0, 0, 1) * 100);
+let engineProgressFrame = 0;
+let engineProgressPct = 0;
+function paintEngineProgress() {
   const pill = $('#engine-pill-label');
-  if (pill && Engine.status === 'busy') pill.textContent = `Engine · ${pct}%`;
+  if (pill && Engine.status === 'busy') pill.textContent = `Engine · ${engineProgressPct}%`;
   const bar = $('#engine-modal-progress');
-  if (bar) bar.style.width = `${pct}%`;
+  if (bar) bar.style.width = `${engineProgressPct}%`;
+}
+function updateEngineProgress(value) {
+  // FFmpeg emits progress events many times per frame's worth of work; writing the DOM on
+  // each one triggers a style recalculation every time. Keep the newest value and paint
+  // once per animation frame instead.
+  engineProgressPct = Math.round(clamp(Number(value) || 0, 0, 1) * 100);
+  if (engineProgressFrame) return;
+  engineProgressFrame = requestAnimationFrame(() => {
+    engineProgressFrame = 0;
+    paintEngineProgress();
+  });
 }
 
 // ---- shared sub-category system -------------------------------------------------
@@ -5275,7 +5446,7 @@ function drawUtilWaveform() {
   const canvas = document.getElementById('util-wf-canvas');
   if (!canvas || !w.peaks) return;
   const ctx = canvas.getContext('2d');
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const dpr = Math.min(window.NV_MAX_DPR || 2, window.devicePixelRatio || 1);
   const rect = canvas.getBoundingClientRect();
   canvas.width = Math.round(rect.width * dpr);
   canvas.height = Math.round(rect.height * dpr);
@@ -14326,9 +14497,9 @@ function renderHistoryList() {
 async function deleteHistoryRecord(id) {
   const record = findRecord(id);
   if (!record) return;
-  if (record.url) URL.revokeObjectURL(record.url);
+  releaseRecordBlob(record);
   state.history = state.history.filter((item) => item.id !== id);
-  try { await idbDelete(id); } catch {}
+  try { await idbDelete(id); await idbBytesDelete(id); } catch {}
   updateChrome();
   renderHistoryList();
   toast('Removed from history', `${record.name} was deleted from local storage.`, 'info');
@@ -14347,7 +14518,7 @@ async function clearHistory() {
     iconName: 'trash-2'
   });
   if (!confirmed) return;
-  state.history.forEach((record) => { if (record.url) URL.revokeObjectURL(record.url); });
+  state.history.forEach(releaseRecordBlob);
   state.history = [];
   try { await idbClear(); } catch {}
   updateChrome();
@@ -14590,7 +14761,7 @@ function drawExtractorWave() {
   if (!canvas) return;
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 8) return;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const dpr = Math.min(window.NV_MAX_DPR || 2, window.devicePixelRatio || 1);
   canvas.width = Math.round(rect.width * dpr);
   canvas.height = Math.round(rect.height * dpr);
   const ctx = canvas.getContext('2d');
@@ -15761,7 +15932,9 @@ function restartEngine() {
 }
 
 /* ---------- preview ---------- */
-function openPreview(record) {
+async function openPreview(record) {
+  if (!record) return;
+  await hydrateRecord(record);
   if (!record) return;
   const kind = kindOfMime(record.mime);
   const tool = TOOLS[record.tool] || TOOLS.converter;
@@ -15796,7 +15969,8 @@ function openPreview(record) {
   });
 }
 
-function sendPreviewToQueue(id) {
+async function sendPreviewToQueue(id) {
+  if (!(await hydrateRecord(findRecord(id) || {}))) { toast('Result unavailable', 'This stored result could not be read back.', 'error'); return; }
   const record = findRecord(id);
   if (!record) return;
   const file = new File([record.blob], record.name, { type: record.mime });
@@ -16200,192 +16374,65 @@ async function handleExtraAction(action, el) {
     case 'util-extract-frames': await utilExtractFrames(); return true;
     case 'util-make-sheet': await utilMakeSheet(); return true;
     case 'util-text-image': utilTextImage(); return true;
-    case 'util-text-paper': utilTextPaper(); return true;
-    case 'tp-paste': {
+    case 'util-text-paper': await utilTextPaper(); return true;
+    case 'tp-insert-image': {
+      const input = document.getElementById('tp-image-file');
+      if (input) input.click();
+      else toast('Unavailable', 'Open Text to paper first.', 'error');
+      return true;
+    }
+    case 'tp-insert-table': {
+      const spec = String(window.prompt('Table size as rows x columns (body rows):', '3 x 3') || '').trim();
+      if (!spec) return true;
+      const match = spec.match(/(\d+)\s*[x×,\s]\s*(\d+)/i);
+      const rows = match ? Math.max(1, Math.min(20, Number(match[1]))) : 3;
+      const cols = match ? Math.max(1, Math.min(10, Number(match[2]))) : 3;
+      const head = '| ' + Array.from({ length: cols }, (_, i) => 'Column ' + (i + 1)).join(' | ') + ' |';
+      const sep = '| ' + Array.from({ length: cols }, () => '---').join(' | ') + ' |';
+      const body = Array.from({ length: rows }, () => '| ' + Array.from({ length: cols }, () => '   ').join(' | ') + ' |').join('\n');
+      const snippet = '\n' + [head, sep, body].join('\n') + '\n';
       const ta = document.querySelector('[data-util="tp-text"]');
       if (!ta) return true;
-      try {
-        const txt = await navigator.clipboard.readText();
-        if (!String(txt || '').trim()) { toast('Clipboard empty', 'Nothing to paste.', 'info'); return true; }
-        ta.value = txt;
-        ta.dispatchEvent(new Event('input', { bubbles: true }));
-        tpSaveDraft(txt);
-        toast('Pasted', txt.length + ' characters inserted.', 'success');
-      } catch (e) {
-        toast('Clipboard blocked', 'Use Ctrl+V in the text box.', 'info');
-      }
-      return true;
-    }
-    case 'tp-clear': {
-      const ta = document.querySelector('[data-util="tp-text"]');
-      if (!ta || !ta.value.trim()) return true;
-      if (await confirmDialog({ title: 'Clear text?', message: 'This clears the editor and the saved draft.', confirmLabel: 'Clear', danger: true, iconName: 'trash' })) {
-        ta.value = '';
-        ta.dispatchEvent(new Event('input', { bubbles: true }));
-        tpSaveDraft('');
-        toast('Cleared', 'Editor emptied.', 'info');
-      }
-      return true;
-    }
-    case 'tp-clean-safe': {
-      const set = (k, v) => { const el = document.querySelector('[data-util="' + k + '"]'); if (el) el.checked = v; };
-      set('tp-clean-zerowidth', true); set('tp-clean-citations', true); set('tp-clean-unescape', true);
-      set('tp-clean-lists', true); set('tp-clean-wrapper', false); set('tp-clean-frontmatter', false);
-      set('tp-clean-preamble', false); set('tp-clean-trailer', false); set('tp-clean-aiboilerplate', false);
-      set('tp-clean-collapse', true);
-      try { tpSaveConfig(tpReadConfig()); } catch {}
-      toast('Safe defaults', 'Conservative cleanup passes enabled.', 'success');
-      return true;
-    }
-    case 'tp-clean-aggressive': {
-      const set = (k, v) => { const el = document.querySelector('[data-util="' + k + '"]'); if (el) el.checked = v; };
-      ['tp-clean-zerowidth','tp-clean-citations','tp-clean-unescape','tp-clean-lists','tp-clean-wrapper',
-       'tp-clean-frontmatter','tp-clean-preamble','tp-clean-trailer','tp-clean-aiboilerplate','tp-clean-collapse','tp-clean-emdash','tp-clean-smartquotes']
-        .forEach((k) => set(k, true));
-      try { tpSaveConfig(tpReadConfig()); } catch {}
-      toast('Aggressive defaults', 'All cleanup passes enabled.', 'success');
-      return true;
-    }
-    case 'tp-clean-now': {
-      const ta = document.querySelector('[data-util="tp-text"]');
-      if (!ta) return true;
-      const opts = {
-        zerowidth: (document.querySelector('[data-util="tp-clean-zerowidth"]')?.checked) ?? true,
-        citations: (document.querySelector('[data-util="tp-clean-citations"]')?.checked) ?? true,
-        unescape: (document.querySelector('[data-util="tp-clean-unescape"]')?.checked) ?? true,
-        lists: (document.querySelector('[data-util="tp-clean-lists"]')?.checked) ?? true,
-        wrapper: (document.querySelector('[data-util="tp-clean-wrapper"]')?.checked) ?? false,
-        frontmatter: (document.querySelector('[data-util="tp-clean-frontmatter"]')?.checked) ?? false,
-        preamble: (document.querySelector('[data-util="tp-clean-preamble"]')?.checked) ?? false,
-        trailer: (document.querySelector('[data-util="tp-clean-trailer"]')?.checked) ?? false,
-        aiboilerplate: (document.querySelector('[data-util="tp-clean-aiboilerplate"]')?.checked) ?? false,
-        collapse: (document.querySelector('[data-util="tp-clean-collapse"]')?.checked) ?? true,
-        emdash: (document.querySelector('[data-util="tp-clean-emdash"]')?.checked) ?? false,
-        smartquotes: (document.querySelector('[data-util="tp-clean-smartquotes"]')?.checked) ?? false
-      };
-      if (!Object.values(opts).some(Boolean)) { toast('Nothing selected', 'Enable at least one cleanup pass.', 'info'); return true; }
-      const result = tpCleanAiText(ta.value, opts);
-      if (result.text === ta.value) { toast('Already clean', 'No selected AI formatting traces found.', 'success'); return true; }
-      ta.value = result.text;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      ta.value = ta.value.slice(0, start) + snippet + ta.value.slice(end);
+      ta.selectionStart = ta.selectionEnd = start + snippet.length;
       ta.dispatchEvent(new Event('input', { bubbles: true }));
-      tpSaveDraft(ta.value);
-      toast('Cleaned', result.changes + ' cleanup pass' + (result.changes === 1 ? '' : 'es') + ' applied.', 'success');
+      toast('Table inserted', cols + ' columns × ' + rows + ' rows.', 'success');
       return true;
     }
-    case 'tp-insert-block': {
+    case 'tp-preset-save': {
+      const name = String(window.prompt('Save the current Text to paper settings as a preset:', 'My preset') || '').trim();
+      if (!name) return true;
+      const vals = {};
+      $$('[data-util^="tp-"]').forEach((f) => {
+        const key = f.dataset.util;
+        if (!key || key === 'tp-text') return;
+        vals[key] = f.value;
+      });
+      tpSaveUserPreset(name.slice(0, 40), vals);
+      const row = document.querySelector('.tp-presets');
+      const saveBtn = document.querySelector('[data-action="tp-preset-save"]');
+      if (row) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tp-preset is-saved';
+        btn.dataset.action = 'tp-preset';
+        btn.dataset.preset = 'user:' + name.slice(0, 40);
+        btn.textContent = name.slice(0, 40);
+        row.insertBefore(btn, saveBtn || null);
+      }
+      toast('Preset saved', name, 'success');
+      return true;
+    }
+    case 'tp-clean-input': {
       const ta = document.querySelector('[data-util="tp-text"]');
       if (!ta) return true;
-      const snippets = {
-        stats: '::: stats\\nMonthly revenue | $48.2k | +12% MoM\\nActive users | 18,905 | 2,140 new\\nAvg. order | $41.20 | +$3.10\\n:::',
-        progress: '::: progress\\nDesign | 90\\nBuild | 65\\nLaunch | 30\\n:::',
-        chart: '::: chart\\nRevenue | 48\\nUsers | 18\\nOrders | 41\\n:::',
-        timeline: '::: timeline\\nStep 1 | Drop in text | Paste markdown or a text file.\\nStep 2 | Pick a preset | Choose paper and typography.\\nStep 3 | Export | Download a PNG or PDF.\\n:::',
-        quote: '::: quote\\nA document is not just text. It is typography, spacing and structure. | NuVerter\\n:::'
-      };
-      const snippet = snippets[el.dataset.block || ''];
-      if (!snippet) return true;
-      const start = Number.isFinite(ta.selectionStart) ? ta.selectionStart : ta.value.length;
-      const end = Number.isFinite(ta.selectionEnd) ? ta.selectionEnd : start;
-      const before = ta.value.slice(0, start);
-      const after = ta.value.slice(end);
-      const padBefore = before && !before.endsWith('\\n\\n') ? (before.endsWith('\\n') ? '\\n' : '\\n\\n') : '';
-      const padAfter = after && !after.startsWith('\\n\\n') ? (after.startsWith('\\n') ? '\\n' : '\\n\\n') : '\\n';
-      const next = before + padBefore + snippet + padAfter + after;
-      ta.value = next;
+      const cleaned = tpCleanText(ta.value, tpCleanupOptions());
+      if (cleaned === ta.value) { toast('Already clean', 'Nothing to change in the input.', 'info'); return true; }
+      ta.value = cleaned;
       ta.dispatchEvent(new Event('input', { bubbles: true }));
-      tpSaveDraft(next);
-      const cursor = (before + padBefore + snippet + padAfter).length;
-      ta.focus();
-      try { ta.setSelectionRange(cursor, cursor); } catch {}
-      toast('Inserted', 'Visual block added to the editor.', 'success');
-      return true;
-    }
-    case 'tp-copy-config': {
-      try {
-        await navigator.clipboard.writeText(JSON.stringify(tpReadConfig(), null, 2));
-        toast('Copied', 'Text-to-Paper settings copied as JSON.', 'success');
-      } catch (e) {
-        toast('Clipboard blocked', 'Could not copy settings.', 'info');
-      }
-      return true;
-    }
-    case 'tp-paste-config': {
-      try {
-        const raw = await navigator.clipboard.readText();
-        const cfg = JSON.parse(raw);
-        if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('invalid');
-        let applied = 0;
-        Object.keys(cfg).forEach((k) => {
-          const el = document.querySelector('[data-util="' + k + '"]');
-          if (el) { el.value = cfg[k]; applied++; }
-        });
-        if (!applied) throw new Error('no matching fields');
-        tpSaveConfig(tpReadConfig());
-        renderView();
-        toast('Applied', applied + ' setting' + (applied === 1 ? '' : 's') + ' imported.', 'success');
-      } catch (e) {
-        toast('Import failed', 'Clipboard did not contain valid Text-to-Paper settings.', 'error');
-      }
-      return true;
-    }
-    case 'tp-save-preset': {
-      openModal({
-        title: 'Save preset',
-        subtitle: 'Store the current Text-to-Paper settings under a name.',
-        size: 'narrow',
-        body: `<div class="field"><div class="field-head"><span class="field-label">Preset name</span></div><input class="input" data-autofocus id="tp-preset-name" type="text" value="" placeholder="My preset" /></div>`,
-        footer: `<button class="btn btn-secondary" data-confirm="no">Cancel</button><button class="btn btn-primary" data-confirm="yes">Save</button>`,
-        onMount: (root) => {
-          root.querySelector('[data-confirm="yes"]').addEventListener('click', () => {
-            const name = (root.querySelector('#tp-preset-name')?.value || '').trim();
-            if (!name) { toast('Name required', 'Enter a preset name.', 'error'); return; }
-            const list = tpLoadUserPresets();
-            list.push({ name, vals: tpReadConfig() });
-            tpSaveUserPresets(list);
-            closeModal();
-            renderView();
-            toast('Saved', 'Preset "' + name + '" added.', 'success');
-          });
-          root.querySelector('[data-confirm="no"]').addEventListener('click', () => closeModal());
-        }
-      });
-      return true;
-    }
-    case 'tp-apply-user-preset': {
-      const idx = Number(el?.dataset?.presetIndex);
-      const list = tpLoadUserPresets();
-      const preset = list[idx];
-      if (!preset) return true;
-      Object.keys(preset.vals || {}).forEach((k) => {
-        const f = document.querySelector('[data-util="' + k + '"]');
-        if (f) {
-          f.value = preset.vals[k];
-          if (f.tagName === 'SELECT') f.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      });
-      try { tpSaveConfig(tpReadConfig()); } catch {}
-      const ta = document.querySelector('[data-util="tp-text"]');
-      if (ta && ta.value.trim()) utilTextPaper();
-      else toast('Preset applied', preset.name + ' — now add some text.', 'success');
-      return true;
-    }
-    case 'tp-delete-user-preset': {
-      const idx = Number(el?.dataset?.presetIndex);
-      const list = tpLoadUserPresets();
-      if (idx < 0 || idx >= list.length) return true;
-      const name = list[idx].name;
-      list.splice(idx, 1);
-      tpSaveUserPresets(list);
-      renderView();
-      toast('Deleted', 'Preset "' + name + '" removed.', 'info');
-      return true;
-    }
-    case 'tp-reset': {
-      if (await confirmDialog({ title: 'Reset settings?', message: 'This restores the default Text to Paper settings. Your text and custom rules stay.', confirmLabel: 'Reset', danger: true, iconName: 'sliders-horizontal' })) {
-        try { localStorage.removeItem(TP_CONFIG_KEY); } catch {}
-        renderView();
-        toast('Reset', 'Settings restored.', 'success');
-      }
+      toast('Input cleaned', 'Blank lines and markers were tidied. Review it, then render.', 'success');
       return true;
     }
     case 'tp-rule-add': {
@@ -16398,7 +16445,7 @@ async function handleExtraAction(action, el) {
       return true;
     }
     case 'tp-preset': {
-      const preset = TP_PRESETS[el.dataset.preset || ''];
+      const preset = tpAllPresets()[el.dataset.preset || ''];
       if (preset) {
         Object.keys(preset.vals).forEach((k) => {
           const f = document.querySelector('[data-util="' + k + '"]');
@@ -16409,7 +16456,7 @@ async function handleExtraAction(action, el) {
         $$('[data-action="tp-preset"]').forEach((b) => b.classList.toggle('is-active', b === el));
         try { tpSaveConfig(tpReadConfig()); } catch {}
         const ta = document.querySelector('[data-util="tp-text"]');
-        if (ta && ta.value.trim()) utilTextPaper();
+        if (ta && ta.value.trim()) await utilTextPaper();
         else toast('Preset applied', preset.label + ' — now add some text.', 'success');
       }
       return true;
@@ -16419,7 +16466,7 @@ async function handleExtraAction(action, el) {
       if (ta) {
         ta.value = tpSampleText();
         ta.dispatchEvent(new Event('input', { bubbles: true }));
-        utilTextPaper();
+        await utilTextPaper();
       }
       return true;
     }
@@ -17230,7 +17277,11 @@ async function handleAction(action, el) {
     case 'preview-record': openPreview(findRecord(id)); break;
     case 'download-record': {
       const record = findRecord(id);
-      if (record) downloadBlob(record.blob, record.name);
+      if (record) {
+        const blob = await ensureRecordBlob(record);
+        if (blob) downloadBlob(blob, record.name);
+        else toast('Download failed', 'This stored result could not be read back.', 'error');
+      }
       break;
     }
     case 'delete-record': await deleteHistoryRecord(id); break;
@@ -17949,8 +18000,23 @@ function showUpdateModal(info) {
   };
 }
 
+// Idle work is what drains a phone: blurred layers and infinite animations repaint the
+// screen forever. Detect the devices that feel it and switch the decorative layers off.
+function applyPerformanceMode() {
+  const root = document.documentElement;
+  const mobile = window.NV_MOBILE === true || root.dataset.mobile === 'true';
+  const mem = Number(navigator.deviceMemory) || 0;
+  const cores = Number(navigator.hardwareConcurrency) || 8;
+  const low = mobile || (mem > 0 && mem <= 4) || cores <= 4;
+  root.classList.toggle('perf-low', low);
+  // Canvas previews stay crisp but stop allocating 4x the pixels on a 3x phone screen.
+  window.NV_MAX_DPR = low ? 1.5 : 2;
+  return low;
+}
+
 async function boot() {
   loadLocalState();
+  applyPerformanceMode();
   try {
     const idbWf = await idbWorkflowsLoad();
     if (Array.isArray(idbWf)) state.workflows = idbWf;
@@ -18155,19 +18221,19 @@ const TP_PRESETS = {
   },
   night: {
     label: 'Night ink',
-    vals: { 'tp-font': 'Inter, system-ui, sans-serif', 'tp-fontsize': '15', 'tp-lh': '1.7', 'tp-margin': '66', 'tp-pcolor': '#111317', 'tp-tcolor': '#e5e7eb', 'tp-hcolor': '#f9fafb', 'tp-hstyle': 'underline', 'tp-hscale': '1', 'tp-texture': 'dots', 'tp-frame': 'corners', 'tp-shadow': 'hard', 'tp-linkcolor': '#7dd3fc', 'tp-hlcolor': '#3f3f46', 'tp-divider': 'solid', 'tp-tablestyle': 'zebra', 'tp-dropcap': 'on', 'tp-accent': '#7dd3fc', 'tp-tablecolor': '#64748b', 'tp-calloutstyle': 'outline' }
+    vals: { 'tp-font': 'Inter, system-ui, sans-serif', 'tp-fontsize': '15', 'tp-lh': '1.7', 'tp-margin': '66', 'tp-pcolor': '#111317', 'tp-tcolor': '#e5e7eb', 'tp-hcolor': '#f9fafb', 'tp-hstyle': 'underline', 'tp-hscale': '1', 'tp-texture': 'dots', 'tp-frame': 'corners', 'tp-shadow': 'hard', 'tp-linkcolor': '#7dd3fc', 'tp-hlcolor': '#3f3f46', 'tp-divider': 'solid', 'tp-tablestyle': 'zebra', 'tp-dropcap': 'on' }
   },
-  editorial: {
-    label: 'Editorial',
-    vals: { 'tp-font': 'Georgia, "Times New Roman", serif', 'tp-fontsize': '16', 'tp-lh': '1.62', 'tp-margin': '72', 'tp-pcolor': '#fdfcf8', 'tp-tcolor': '#292524', 'tp-hcolor': '#7f1d1d', 'tp-hstyle': 'rule', 'tp-hscale': '1.15', 'tp-texture': 'none', 'tp-frame': 'thin', 'tp-shadow': 'soft', 'tp-linkcolor': '#b91c1c', 'tp-hlcolor': '#fef3c7', 'tp-divider': 'double', 'tp-tablestyle': 'ledger', 'tp-dropcap': 'on', 'tp-accent': '#b91c1c', 'tp-tablecolor': '#a8a29e', 'tp-calloutstyle': 'outline', 'tp-tabledense': 'comfortable' }
+  print: {
+    label: 'Print-friendly',
+    vals: { 'tp-font': 'Georgia, serif', 'tp-fontsize': '16', 'tp-lh': '1.55', 'tp-margin': '72', 'tp-pcolor': '#ffffff', 'tp-tcolor': '#111111', 'tp-hcolor': '#000000', 'tp-hstyle': 'plain', 'tp-hscale': '1', 'tp-texture': 'none', 'tp-frame': 'none', 'tp-shadow': 'none', 'tp-linkcolor': '#111111', 'tp-hlcolor': '#f2f2f2', 'tp-divider': 'solid', 'tp-tablestyle': 'grid', 'tp-dropcap': 'off' }
   },
-  memo: {
-    label: 'Memo',
-    vals: { 'tp-font': 'Inter, system-ui, sans-serif', 'tp-fontsize': '14', 'tp-lh': '1.65', 'tp-margin': '54', 'tp-pcolor': '#fffef8', 'tp-tcolor': '#334155', 'tp-hcolor': '#0f172a', 'tp-hstyle': 'bar', 'tp-hscale': '1', 'tp-texture': 'none', 'tp-frame': 'none', 'tp-shadow': 'soft', 'tp-linkcolor': '#0f766e', 'tp-hlcolor': '#ccfbf1', 'tp-divider': 'dashed', 'tp-tablestyle': 'zebra', 'tp-dropcap': 'off', 'tp-accent': '#0f766e', 'tp-tablecolor': '#94a3b8', 'tp-calloutstyle': 'tinted', 'tp-tabledense': 'compact' }
+  ebook: {
+    label: 'E-reader',
+    vals: { 'tp-size': 'a5', 'tp-orient': 'portrait', 'tp-font': 'Georgia, serif', 'tp-fontsize': '16', 'tp-lh': '1.65', 'tp-margin': '44', 'tp-pcolor': '#fffdf7', 'tp-tcolor': '#222222', 'tp-hcolor': '#111111', 'tp-hstyle': 'plain', 'tp-hscale': '0.95', 'tp-texture': 'none', 'tp-frame': 'none', 'tp-shadow': 'soft', 'tp-linkcolor': '#1d4ed8', 'tp-hlcolor': '#fde68a', 'tp-divider': 'solid', 'tp-tablestyle': 'plain', 'tp-dropcap': 'on' }
   },
-  indexcard: {
-    label: 'Index card',
-    vals: { 'tp-size': 'a5', 'tp-font': 'Inter, system-ui, sans-serif', 'tp-fontsize': '14', 'tp-lh': '1.65', 'tp-margin': '46', 'tp-pcolor': '#fffdf2', 'tp-tcolor': '#1f2937', 'tp-hcolor': '#0f172a', 'tp-hstyle': 'underline', 'tp-hscale': '1.1', 'tp-texture': 'ruled', 'tp-frame': 'corners', 'tp-shadow': 'hard', 'tp-linkcolor': '#b45309', 'tp-hlcolor': '#fde68a', 'tp-divider': 'solid', 'tp-tablestyle': 'plain', 'tp-dropcap': 'off', 'tp-accent': '#b45309', 'tp-tablecolor': '#d6d3d1', 'tp-calloutstyle': 'bar', 'tp-tabledense': 'compact' }
+  poster: {
+    label: 'Poster',
+    vals: { 'tp-size': 'a3', 'tp-orient': 'landscape', 'tp-font': 'Inter, system-ui, sans-serif', 'tp-fontsize': '26', 'tp-lh': '1.35', 'tp-margin': '90', 'tp-pcolor': '#ffffff', 'tp-tcolor': '#111827', 'tp-hcolor': '#111827', 'tp-hstyle': 'bar', 'tp-hscale': '1.25', 'tp-texture': 'none', 'tp-frame': 'none', 'tp-shadow': 'soft', 'tp-linkcolor': '#2563eb', 'tp-hlcolor': '#fde68a', 'tp-divider': 'thick', 'tp-tablestyle': 'zebra', 'tp-dropcap': 'off' }
   }
 };
 
@@ -18722,76 +18788,309 @@ function tpParseTableAt(styled, si) {
   return { item: { type: 'table', header, rows, aligns }, next: ti - 1 };
 }
 
-async function utilTextPaper() {
+/* ---- text cleanup ---- */
+function tpCleanupOptions() {
   const val = (k, d) => { const el = document.querySelector('[data-util="' + k + '"]'); return el ? el.value : d; };
-  const rawText = val('tp-text', '');
-  if (!rawText.trim()) { toast('No text', 'Type something first.', 'error'); return; }
-  const rules = tpReadRules();
-  tpSaveRules(rules);
-  tpSaveConfig(tpReadConfig());
-  tpSaveDraft(rawText);
-
-  const cleanOpts = {
-    zerowidth: val('tp-clean-zerowidth', 'on') === 'on',
-    citations: val('tp-clean-citations', 'on') === 'on',
-    unescape: val('tp-clean-unescape', 'on') === 'on',
-    lists: val('tp-clean-lists', 'on') === 'on',
-    wrapper: val('tp-clean-wrapper', 'off') === 'on',
-    frontmatter: val('tp-clean-frontmatter', 'off') === 'on',
-    preamble: val('tp-clean-preamble', 'off') === 'on',
-    trailer: val('tp-clean-trailer', 'off') === 'on',
-    aiboilerplate: val('tp-clean-aiboilerplate', 'off') === 'on',
-    collapse: val('tp-clean-collapse', 'on') === 'on'
+  return {
+    blank: val('tp-clean-blank', 'off'),
+    join: val('tp-clean-join', 'off') === 'on',
+    flatten: val('tp-clean-flat', 'off') === 'on',
+    sep: val('tp-clean-sep', ', '),
+    protect: val('tp-clean-protect', 'both'),
+    spaces: val('tp-clean-spaces', 'off') === 'on',
+    bullets: val('tp-clean-bullets', 'off') === 'on'
   };
-  const cleaned = tpCleanAiText(rawText, cleanOpts);
-  const text = cleaned.text;
+}
 
+function tpTableishLine(line) {
+  const s = String(line || '');
+  return /^\s*\|/.test(s) || /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(s);
+}
+
+function tpProtectedRows(lines, protect) {
+  const marks = lines.map(() => false);
+  if (protect === 'none') return marks;
+  const both = protect === 'both';
+  let inFence = false;
+  lines.forEach((line, i) => {
+    if (/^\s*(```|~~~)/.test(line)) {
+      if (both) { marks[i] = true; inFence = !inFence; }
+      return;
+    }
+    if (both && inFence) marks[i] = true;
+  });
+  for (let i = 0; i < lines.length; i++) {
+    if (marks[i] || !tpTableishLine(lines[i])) continue;
+    let j = i;
+    while (j < lines.length && !marks[j] && tpTableishLine(lines[j])) j++;
+    let hasPipe = false;
+    for (let k = i; k < j; k++) if (/^\s*\|/.test(lines[k])) { hasPipe = true; break; }
+    if (hasPipe) for (let k = i; k < j; k++) marks[k] = true;
+    i = j - 1;
+  }
+  return marks;
+}
+
+function tpCleanText(text, opts) {
+  const o = { blank: 'off', join: false, flatten: false, sep: ', ', protect: 'both', spaces: false, bullets: false, ...(opts || {}) };
+  const src = String(text == null ? '' : text).replace(/\r\n?/g, '\n');
+  if (o.blank === 'off' && !o.join && !o.flatten && !o.spaces && !o.bullets) return src;
+  const rawLines = src.split('\n');
+  const marks = tpProtectedRows(rawLines, o.protect);
+  let rows = rawLines.map((t, i) => ({ text: t, prot: marks[i] }));
+
+  rows.forEach((r) => {
+    if (r.prot) return;
+    r.text = r.text.replace(/[ \t]+$/, '');
+    if (o.spaces) {
+      const lead = (r.text.match(/^\s*/) || [''])[0];
+      r.text = lead + r.text.slice(lead.length).replace(/[ \t]+/g, ' ');
+    }
+    if (o.bullets) {
+      r.text = r.text.replace(/^(\s*)[*+]\s+/, '$1- ');
+      r.text = r.text.replace(/^(\s*)(\d+)[)]\s+/, '$1$2. ');
+    }
+  });
+
+  const isBlank = (r) => !r.prot && !r.text.trim();
+
+  if (o.blank === 'collapse' || o.blank === 'remove') {
+    if (o.blank === 'collapse') {
+      let prevBlank = false;
+      rows = rows.filter((r) => {
+        if (!isBlank(r)) { prevBlank = false; return true; }
+        if (prevBlank) return false;
+        prevBlank = true;
+        return true;
+      });
+    } else {
+      const keep = rows.map(() => true);
+      let blankKept = false;
+      rows.forEach((r, i) => {
+        if (!isBlank(r)) { blankKept = false; return; }
+        let p = i - 1; while (p >= 0 && isBlank(rows[p])) p--;
+        let n = i + 1; while (n < rows.length && isBlank(rows[n])) n++;
+        const betweenTables = p >= 0 && n < rows.length && rows[p].prot && rows[n].prot && /^\s*\|/.test(rows[n].text) && !blankKept;
+        if (betweenTables) { keep[i] = true; blankKept = true; }
+        else keep[i] = false;
+      });
+      rows = rows.filter((r, i) => keep[i]);
+    }
+    while (rows.length && isBlank(rows[0])) rows.shift();
+    while (rows.length && isBlank(rows[rows.length - 1])) rows.pop();
+  }
+
+  const isHardBlock = (s) => /^\s*(#{1,6}\s|>|\||```|~~~)/.test(s) || /^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(s);
+  const isBlockStart = (s) => isHardBlock(s) || /^\s*([-*+]\s|\d+[.)]\s)/.test(s);
+
+  if (o.join) {
+    const joined = [];
+    rows.forEach((r) => {
+      if (isBlank(r) || r.prot) { joined.push(r); return; }
+      const prev = joined[joined.length - 1];
+      if (prev && !prev.prot && !isBlank(prev) && !isHardBlock(prev.text) && !isBlockStart(r.text)) {
+        prev.text = prev.text.replace(/\s+$/, '') + ' ' + r.text.trim();
+        return;
+      }
+      joined.push({ ...r });
+    });
+    rows = joined;
+  }
+
+  if (o.flatten) {
+    const out = [];
+    let buf = [];
+    const flush = () => { if (buf.length) { out.push(buf.join(o.sep)); buf = []; } };
+    rows.forEach((r) => {
+      if (r.prot) { flush(); out.push(r.text); return; }
+      if (!r.text.trim()) return;
+      buf.push(r.text.trim());
+    });
+    flush();
+    return out.join('\n');
+  }
+
+  return rows.map((r) => r.text).join('\n');
+}
+
+/* ---------- text to paper: saved presets ---------- */
+const TP_USER_PRESETS_KEY = 'NuVerter-textpaper-presets';
+
+function tpUserPresets() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TP_USER_PRESETS_KEY) || '{}');
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch { return {}; }
+}
+
+function tpSaveUserPreset(name, vals) {
+  const all = tpUserPresets();
+  all[name] = { label: name, vals: { ...(vals || {}) } };
+  try { localStorage.setItem(TP_USER_PRESETS_KEY, JSON.stringify(all)); } catch {}
+  return all;
+}
+
+function tpAllPresets() {
+  const out = { ...TP_PRESETS };
+  const user = tpUserPresets();
+  Object.keys(user).forEach((name) => {
+    out['user:' + name] = { label: name, vals: (user[name] && user[name].vals) || {} };
+  });
+  return out;
+}
+
+function tpPresetButtonsHtml() {
+  const all = tpAllPresets();
+  return Object.keys(all).map((k) => `<button type="button" class="tp-preset${k.startsWith('user:') ? ' is-saved' : ''}" data-action="tp-preset" data-preset="${esc(k)}">${esc(all[k].label)}</button>`).join('');
+}
+
+function tpSafeName(name, fallback) {
+  const clean = String(name || '').trim().replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ').slice(0, 80).trim();
+  return clean || fallback || 'text-to-paper';
+}
+
+/* ---------- text to paper: images ---------- */
+const TP_IMG_CACHE = new Map();
+
+function tpLoadImage(src) {
+  const url = String(src || '').trim();
+  if (!url) return Promise.resolve(null);
+  if (TP_IMG_CACHE.has(url)) return TP_IMG_CACHE.get(url);
+  const p = new Promise((resolve) => {
+    const img = new Image();
+    let done = false;
+    const finish = (value) => { if (done) return; done = true; resolve(value); };
+    if (!/^data:/i.test(url) && !/^blob:/i.test(url)) img.crossOrigin = 'anonymous';
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
+    setTimeout(() => finish(null), 15000);
+    try { img.src = url; } catch { finish(null); }
+  });
+  TP_IMG_CACHE.set(url, p);
+  return p;
+}
+
+function tpImageLine(line) {
+  const m = String(line || '').trim().match(/^!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)$/);
+  return m ? { alt: m[1], src: m[2] } : null;
+}
+
+function tpPlainText(str) {
+  return String(str || '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__|~~|==|`)/g, '')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/_([^_]+)_/g, '$1')
+    .trim();
+}
+
+function tpWrapPlain(ctx, text, maxWidth) {
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  const lines = [];
+  let cur = '';
+  words.forEach((w) => {
+    const next = cur ? cur + ' ' + w : w;
+    if (cur && ctx.measureText(next).width > maxWidth) { lines.push(cur); cur = w; }
+    else cur = next;
+  });
+  if (cur) lines.push(cur);
+  return lines.length ? lines : [''];
+}
+
+function tpBuildTocItems(heads, depth) {
+  const entries = heads.filter((h) => h.level <= depth);
+  if (!entries.length) return [];
+  return [
+    { type: 'toc-title' },
+    ...entries.map((h) => ({ type: 'toc', text: h.text, page: h.page + 1, level: h.level })),
+    { type: 'pagebreak' }
+  ];
+}
+
+/* ---------- text to paper: settings ---------- */
+function tpReadSettings() {
+  const val = (k, d) => { const el = document.querySelector('[data-util="' + k + '"]'); return el ? el.value : d; };
+  const num = (k, d) => { const v = Number(val(k, d)); return Number.isFinite(v) ? v : d; };
+  const clampNum = (v, lo, hi, d) => Math.min(hi, Math.max(lo, Number.isFinite(v) ? v : d));
   const sizeSel = val('tp-size', 'a4');
-  const landscape = val('tp-orient', 'portrait') === 'landscape';
-  let W = 794, H = 1123;
-  if (sizeSel === 'a4') { W = 794; H = 1123; }
-  else if (sizeSel === 'letter') { W = 816; H = 1056; }
-  else if (sizeSel === 'a5') { W = 559; H = 794; }
-  else { W = Number(val('tp-cw', 794)) || 794; H = Number(val('tp-ch', 1123)) || 1123; }
-  if (landscape && sizeSel !== 'custom') { const t = W; W = H; H = t; }
-  const margin = Number(val('tp-margin', 64)) || 0;
-  const pg = Number(val('tp-pg', 8)) || 0;
-  const font = val('tp-font', 'Georgia, serif');
-  const fontSize = Number(val('tp-fontsize', 16)) || 16;
-  const lh = Number(val('tp-lh', 1.6)) || 1.6;
-  const align = val('tp-align', 'left');
-  const md = val('tp-md', 'on') === 'on';
-  const tcolor = val('tp-tcolor', '#1f2937');
-  const pcolor = val('tp-pcolor', '#ffffff');
-  const shadow = val('tp-shadow', 'soft');
-  const watermark = val('tp-watermark', '');
-  const firstIndent = Math.max(0, Number(val('tp-pindent', 0)) || 0);
-  const textureStrength = clamp(Number(val('tp-texstr', 100)) || 0, 0, 200) / 100;
-  const exportScale = clamp(Number(val('tp-scale', 1)) || 1, 1, 4);
-  const fileName = safeName(val('tp-filename', 'text-to-paper') || 'text-to-paper').replace(/\.(png|pdf)$/i, '');
+  const sizes = {
+    a3: [1123, 1587], a4: [794, 1123], a5: [559, 794], a6: [397, 559],
+    letter: [816, 1056], legal: [816, 1344], tabloid: [1056, 1632]
+  };
+  let W, H;
+  if (sizes[sizeSel]) { W = sizes[sizeSel][0]; H = sizes[sizeSel][1]; }
+  else { W = Math.max(200, num('tp-cw', 794)); H = Math.max(200, num('tp-ch', 1123)); }
+  const orient = val('tp-orient', 'auto');
+  if (orient === 'landscape' && W < H) { const t = W; W = H; H = t; }
+  else if (orient === 'portrait' && W > H) { const t = W; W = H; H = t; }
+  return {
+    text: val('tp-text', ''),
+    rules: tpReadRules(),
+    W, H,
+    margin: clampNum(num('tp-margin', 64), 0, 220, 64),
+    pg: clampNum(num('tp-pg', 8), 0, 80, 8),
+    font: val('tp-font', 'Georgia, serif') || 'Georgia, serif',
+    fontSize: clampNum(num('tp-fontsize', 16), 6, 96, 16),
+    lh: clampNum(num('tp-lh', 1.6), 0.9, 3.2, 1.6),
+    align: val('tp-align', 'left'),
+    md: val('tp-md', 'on') === 'on',
+    tcolor: val('tp-tcolor', '#1f2937'),
+    pcolor: val('tp-pcolor', '#ffffff'),
+    shadow: val('tp-shadow', 'soft'),
+    watermark: val('tp-watermark', ''),
+    wmOpacity: clampNum(num('tp-wmopacity', 8), 1, 60, 8),
+    headingStyle: val('tp-hstyle', 'plain'),
+    headingScale: clampNum(num('tp-hscale', 1), 0.5, 3, 1),
+    headingColor: val('tp-hcolor', '#111827') || '#111827',
+    bulletChar: val('tp-bullet', '•') || '•',
+    numSuffix: val('tp-numsuffix', '.'),
+    highlightColor: val('tp-hlcolor', '#fde68a') || '#fde68a',
+    linkColor: val('tp-linkcolor', '#2563eb') || '#2563eb',
+    texture: val('tp-texture', 'none'),
+    frame: val('tp-frame', 'none'),
+    divider: val('tp-divider', 'solid'),
+    tableStyle: val('tp-tablestyle', 'grid'),
+    dropCap: val('tp-dropcap', 'off') === 'on',
+    headerText: val('tp-header', ''),
+    footerText: val('tp-footer', ''),
+    pageNums: val('tp-pagenums', 'none'),
+    h1NewPage: val('tp-h1newpage', 'off') === 'on',
+    keepNext: val('tp-keepnext', 'on') === 'on',
+    toc: val('tp-toc', 'off') === 'on',
+    tocDepth: clampNum(num('tp-tocdepth', 2), 1, 6, 2),
+    imgWidth: clampNum(num('tp-imgwidth', 100), 10, 100, 100),
+    imgAlign: val('tp-imgalign', 'center'),
+    live: val('tp-live', 'off') === 'on',
+    cover: {
+      enabled: val('tp-cover', 'off') === 'on',
+      title: val('tp-cover-title', ''),
+      subtitle: val('tp-cover-sub', ''),
+      author: val('tp-cover-author', ''),
+      date: val('tp-cover-date', ''),
+      logo: val('tp-cover-logo', '')
+    },
+    meta: {
+      title: val('tp-meta-title', ''),
+      author: val('tp-meta-author', ''),
+      subject: val('tp-meta-subject', ''),
+      keywords: val('tp-meta-keywords', '')
+    },
+    filename: tpSafeName(val('tp-filename', ''), 'text-to-paper')
+  };
+}
 
-  const headingStyle = val('tp-hstyle', 'plain');
-  const headingScale = Number(val('tp-hscale', 1)) || 1;
-  const headingColor = val('tp-hcolor', '#111827') || '#111827';
-  const bulletChar = val('tp-bullet', '•') || '•';
-  const numSuffix = val('tp-numsuffix', '.');
-  const highlightColor = val('tp-hlcolor', '#fde68a') || '#fde68a';
-  const linkColor = val('tp-linkcolor', '#2563eb') || '#2563eb';
-  const accent = val('tp-accent', '#2563eb') || '#2563eb';
-  const tableColor = val('tp-tablecolor', '#94a3b8') || '#94a3b8';
-  const texture = val('tp-texture', 'none');
-  const frame = val('tp-frame', 'none');
-  const divider = val('tp-divider', 'solid');
-  const tableStyle = val('tp-tablestyle', 'grid');
-  const tableDense = val('tp-tabledense', 'comfortable');
-  const calloutStyle = val('tp-calloutstyle', 'tinted');
-  const dropCap = val('tp-dropcap', 'off') === 'on';
-  const headerText = val('tp-header', '');
-  const footerText = val('tp-footer', '');
-  const pageNums = val('tp-pagenums', 'none');
+let tpRenderToken = 0;
 
+async function utilTextPaper() {
+  const myToken = ++tpRenderToken;
+  const s = tpReadSettings();
+  if (!s.text.trim() && !s.cover.enabled) { toast('No text', 'Type something first.', 'error'); return; }
+  const cleanText = tpCleanText(s.text, tpCleanupOptions());
+  tpSaveRules(s.rules);
+  const { W, H, margin, pg, font, fontSize, lh, align, md, tcolor, pcolor, shadow, watermark, headingStyle, headingScale, headingColor, bulletChar, numSuffix, highlightColor, linkColor, texture, frame, divider, tableStyle, dropCap, headerText, footerText, pageNums, rules } = s;
   const maxW = Math.max(80, W - margin * 2);
-  const styled = tpApplyTextRules(text, rules);
+  const styled = tpApplyTextRules(cleanText, rules);
 
   /* ---- footnotes ---- */
   const footnoteDefs = {};
@@ -18832,6 +19131,10 @@ async function utilTextPaper() {
       continue;
     }
     if (inCode) { codeLines.push(line); continue; }
+    if (/^\s*(?:\\pagebreak|\\newpage|<!--\s*pagebreak\s*-->)\s*$/i.test(line)) {
+      items.push({ type: 'pagebreak' });
+      continue;
+    }
     if (!line.trim()) { items.push({ type: 'space' }); continue; }
 
     const lead = (line.match(/^\s*/) || [''])[0];
@@ -18840,16 +19143,8 @@ async function utilTextPaper() {
     const indent = depth * fontSize * 0.85;
 
     if (md) {
-      const fnDef = body.match(/^\[\^([^\]]+)\]:\s*(.*)$/);
-      if (fnDef) { si++; continue; }
-      const imgMatch = body.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
-      if (imgMatch) {
-        const src = imgMatch[2].trim();
-        let img = null, iw = 0, ih = 0;
-        try { const loaded = await tpLoadImage(src); img = loaded; iw = loaded.naturalWidth || loaded.width || 0; ih = loaded.naturalHeight || loaded.height || 0; } catch {}
-        items.push({ type: 'image', alt: imgMatch[1], src, img, w: iw, h: ih, indent });
-        continue;
-      }
+      const img = tpImageLine(body);
+      if (img) { items.push({ type: 'image', src: img.src, alt: img.alt }); continue; }
       const table = tpParseTableAt(styled, si);
       if (table) {
         items.push(table.item);
@@ -18922,15 +19217,17 @@ async function utilTextPaper() {
   }
   flushCode();
 
-  const hasFootnotes = footnoteOrder.some((id) => footnoteDefs[id]);
-  if (hasFootnotes) {
-    items.push({ type: 'heading', level: 6, text: 'Footnotes', indent: 0, style: null });
-    footnoteOrder.forEach((id) => {
-      const txt = footnoteDefs[id];
-      if (!txt) return;
-      items.push({ type: 'list', marker: TP_FOOTNOTES[id] + '.', text: txt, indent: 0, style: null });
-    });
-  }
+  /* ---- load images before pagination ---- */
+  await Promise.all(items.filter((it) => it.type === 'image').map(async (it) => { it.img = await tpLoadImage(it.src); }));
+  let coverImg = null;
+  if (s.cover.enabled && s.cover.logo) coverImg = await tpLoadImage(s.cover.logo);
+
+  // A newer render started while images were loading — drop this one.
+  if (myToken !== tpRenderToken) return;
+
+  const firstHeading = items.find((it) => it.type === 'heading');
+  const docTitle = s.meta.title || s.cover.title || (firstHeading ? tpPlainText(firstHeading.text) : '') || 'Text to paper';
+  const todayStr = new Date().toLocaleDateString();
 
   /* ---- measurement + wrapping ---- */
   const tmp = document.createElement('canvas').getContext('2d');
@@ -18941,17 +19238,18 @@ async function utilTextPaper() {
   };
   const measureSegs = (segs, base, bold) => {
     let w = 0;
-    segs.forEach((s) => { tmp.font = segFont(s, base, bold); w += tmp.measureText(s.t).width; });
+    segs.forEach((seg) => { tmp.font = segFont(seg, base, bold); w += tmp.measureText(seg.t).width; });
     return w;
   };
+
   const wrapSegs = (segs, base, bold, maxWidth) => {
     const out = [];
     const words = [];
     let cur = [], curW = 0;
-    segs.forEach((s) => {
-      String(s.t).split(/(\s+)/).forEach((part) => {
+    segs.forEach((seg) => {
+      String(seg.t).split(/(\s+)/).forEach((part) => {
         if (part === '') return;
-        words.push({ ...s, t: part, space: /^\s+$/.test(part) });
+        words.push({ ...seg, t: part, space: /^\s+$/.test(part) });
       });
     });
     const widthOf = (w) => { tmp.font = segFont(w, base, bold); return tmp.measureText(w.t).width; };
@@ -19024,388 +19322,241 @@ async function utilTextPaper() {
   };
 
   /* ---- paginate ---- */
-  const pages = [];
-  let ops = [];
-  let y = margin;
-  let dropDone = false;
-  const pageBottom = H - margin;
-  const newPage = () => { if (ops.length) { pages.push(ops); ops = []; } y = margin; };
-  const ensure = (h) => { if (y + h > pageBottom && y > margin + 1) newPage(); };
+  const paginate = (list) => {
+    const pages = [];
+    let ops = [];
+    let y = margin;
+    let dropDone = false;
+    const heads = [];
+    const pageBottom = H - margin;
+    const flushPage = () => { if (ops.length) { pages.push(ops); ops = []; } };
+    const newPage = () => { flushPage(); y = margin; };
+    const ensure = (h) => { if (y + h > pageBottom && y > margin + 1) newPage(); };
 
-  items.forEach((it) => {
-    if (it.type === 'space') { y += fontSize * 0.65; return; }
-    if (it.type === 'hr') { ensure(fontSize); ops.push({ type: 'hr', y, style: divider, label: it.label || '' }); y += fontSize * 0.9; return; }
+    list.forEach((it) => {
+      if (it.type === 'pagebreak') { newPage(); return; }
+      if (it.type === 'space') { y += fontSize * 0.65; return; }
+      if (it.type === 'hr') { ensure(fontSize); ops.push({ type: 'hr', y, style: divider }); y += fontSize * 0.9; return; }
 
-    if (it.type === 'code') {
-      const cSize = Math.max(8, fontSize * 0.9);
-      const cH = cSize * 1.55;
-      y += cSize * 0.5;
-      (it.lines.length ? it.lines : ['']).forEach((codeLine) => {
-        const wrapped = wrapSegs([{ t: codeLine || ' ', code: true }], cSize, false, Math.max(40, maxW - 16));
-        wrapped.forEach((segLine) => {
-          ensure(cH);
-          ops.push({ type: 'code', y, size: cSize, indent: 0, segs: segLine });
-          y += cH;
+      if (it.type === 'toc-title') {
+        const size = fontSize * 1.5 * headingScale;
+        const h = size * Math.max(1.15, lh);
+        ensure(h + fontSize * 1.2);
+        ops.push({
+          type: 'text', y, size, indent: 0, segs: [{ t: 'Contents' }], bold: true,
+          align: 'left', heading: headingStyle, color: headingColor, lastLine: true,
+          prefix: '', prefixW: 0, quote: false
         });
-      });
-      y += cSize * 0.5 + pg * 0.5;
-      return;
-    }
-
-    if (it.type === 'table') {
-      const tSize = Math.max(8, fontSize * 0.92);
-      const cols = Math.max(1, it.header.length, ...it.rows.map((r) => r.length));
-      const allRows = [it.header, ...it.rows].map((r) => Array.from({ length: cols }, (_, i) => String(r[i] || '')));
-      const padX = tableDense === 'compact' ? 4 : tableDense === 'airy' ? 9 : 6;
-      const padY = tableDense === 'compact' ? 2 : tableDense === 'airy' ? 7 : 4;
-      const natural = Array(cols).fill(24);
-      allRows.forEach((r, ri) => {
-        r.forEach((c, ci) => {
-          tmp.font = (ri === 0 ? 'bold ' : '') + tSize + 'px ' + font;
-          natural[ci] = Math.max(natural[ci], Math.min(maxW * .55, tmp.measureText(c).width + padX * 2));
-        });
-      });
-      const totalNat = natural.reduce((a, b) => a + b, 0);
-      const scale = totalNat > maxW ? maxW / totalNat : 1;
-      const colW = natural.map((w) => Math.max(48, w * scale));
-      const totalW = colW.reduce((a, b) => a + b, 0);
-      if (totalW > maxW) { const k = maxW / totalW; for (let ci = 0; ci < cols; ci++) colW[ci] = Math.max(36, colW[ci] * k); }
-      const rowSegs = allRows.map((r, ri) => r.map((c) => tpParseInline(c, rules, ri === 0 ? { bold: true } : {}, md, linkColor)));
-      const rowLines = rowSegs.map((cells, ri) => cells.map((segs, ci) => wrapSegs(segs, tSize, ri === 0, Math.max(20, colW[ci] - padX * 2))));
-      const rowH = rowLines.map((lines) => Math.max(1, ...lines.map((l) => l.length)) * tSize * 1.35 + padY * 2);
-      y += tSize * 0.4;
-      ensure(rowH[0] + (rowH[1] || 0));
-      rowLines.forEach((cells, ri) => {
-        ensure(rowH[ri]);
-        ops.push({ type: 'table-row', y, x: margin, colW: [...colW], aligns: it.aligns, header: ri === 0, cells, height: rowH[ri], size: tSize, style: tableStyle, zebra: ri % 2 === 1 });
-        y += rowH[ri];
-      });
-      y += pg;
-      return;
-    }
-
-    if (it.type === 'image') {
-      const maxH = Math.min(H * 0.46, 420);
-      let drawW = maxW, drawH = 0;
-      if (it.img && it.w && it.h) {
-        drawW = Math.min(maxW, it.w);
-        drawH = drawW * (it.h / it.w);
-        if (drawH > maxH) { drawH = maxH; drawW = drawH * (it.w / it.h); }
-      } else {
-        drawH = Math.max(28, fontSize * 2.2);
-      }
-      const captionH = it.alt ? fontSize * 1.25 : 0;
-      ensure(drawH + captionH + pg * 0.5);
-      ops.push({ type: 'image', y, x: margin + (maxW - drawW) / 2, w: drawW, h: drawH, img: it.img, alt: it.alt, src: it.src });
-      y += drawH + (it.alt ? 4 : 0);
-      if (it.alt) {
-        ops.push({ type: 'image-caption', y, text: it.alt, size: Math.max(8, fontSize * 0.78) });
-        y += captionH;
-      }
-      y += pg;
-      return;
-    }
-
-    if (it.type === 'directive') {
-      const rows = it.rows || [];
-      const titleSize = Math.max(8, fontSize * 0.74);
-      const titleH = it.title ? titleSize * 2.1 : 0;
-      const pushTitle = (reserve) => {
-        if (!it.title) return;
-        ensure(titleH + (reserve || 0));
-        ops.push({ type: 'directive-title', y, text: it.title, size: titleSize, color: accent });
-        y += titleH;
-      };
-
-      if (it.kind === 'stats') {
-        const cards = rows
-          .filter((r) => r.length >= 2 && String(r[0] || '').trim() && String(r[1] || '').trim())
-          .map((r) => ({ label: String(r[0]), value: String(r[1]), note: String(r[2] || '') }));
-        if (!cards.length) return;
-        const cols = maxW < 360 ? 1 : maxW < 560 ? Math.min(2, cards.length) : Math.min(3, cards.length);
-        const gap = Math.max(6, fontSize * 0.55);
-        const cardW = (maxW - gap * (cols - 1)) / cols;
-        const pad = Math.max(9, fontSize * 0.7);
-        const labelSize = Math.max(7.5, fontSize * 0.64);
-        const noteSize = Math.max(7.5, fontSize * 0.68);
-        const noteH = noteSize * 1.35;
-        const prepared = cards.map((c) => {
-          const labelSegs = tpParseInline(c.label.toUpperCase(), rules, { bold: true }, md, linkColor);
-          const valueSegs = tpParseInline(c.value, rules, { bold: true }, md, linkColor);
-          const noteSegs = c.note ? tpParseInline(c.note, rules, {}, md, linkColor) : [];
-          const valueSize = fitSegSize(valueSegs, fontSize * 1.55, true, Math.max(24, cardW - pad * 2), Math.max(8, fontSize * 0.8));
-          const noteLines = noteSegs.length ? wrapSegs(noteSegs, noteSize, false, Math.max(20, cardW - pad * 2)) : [];
-          const h = pad * 2 + labelSize * 1.25 + 4 + valueSize * 1.1 + (noteLines.length ? 5 + noteLines.length * noteH : 0);
-          return { ...c, labelSegs, valueSegs, noteLines, valueSize, h };
-        });
-        const cardH = Math.max(48, ...prepared.map((c) => c.h));
-        const rowsOfCards = [];
-        for (let i = 0; i < prepared.length; i += cols) rowsOfCards.push(prepared.slice(i, i + cols));
-        y += fontSize * 0.25;
-        pushTitle(cardH + gap);
-        rowsOfCards.forEach((rowCards, ri) => {
-          ensure(cardH + (ri ? gap : 0));
-          rowCards.forEach((card, ci) => {
-            ops.push({
-              type: 'stat-card', x: margin + ci * (cardW + gap), y, w: cardW, h: cardH,
-              labelSegs: card.labelSegs, valueSegs: card.valueSegs, noteLines: card.noteLines,
-              labelSize, valueSize: card.valueSize, noteSize, noteH, note: card.note
-            });
-          });
-          y += cardH + gap;
-        });
-        y -= gap;
-        y += pg;
+        y += h + fontSize * 0.7;
         return;
       }
 
-      if (it.kind === 'progress') {
-        const list = rows.filter((r) => r.length >= 2 && String(r[0] || '').trim());
-        if (!list.length) return;
-        const labelSize = Math.max(8, fontSize * 0.82);
-        const rowH = Math.max(28, fontSize * 2.1);
-        const barH = Math.max(6, fontSize * 0.42);
-        pushTitle(rowH);
-        list.forEach((r) => {
-          const raw = String(r[1] || '');
-          let num = parseFloat(raw.replace(',', '.'));
-          if (!Number.isFinite(num)) num = 0;
-          if (!/%/.test(raw) && /\./.test(raw) && num > 0 && num <= 1) num *= 100;
-          const pct = clamp(num, 0, 100);
-          const rowColor = /^#[0-9a-f]{6}$/i.test(String(r[2] || '')) ? String(r[2]) : accent;
-          ensure(rowH);
-          ops.push({
-            type: 'progress', y, x: margin, w: maxW, labelSegs: tpParseInline(String(r[0]), rules, {}, md, linkColor),
-            pct, pctLabel: Math.round(pct) + '%', color: rowColor, labelSize, barH, rowH
-          });
-          y += rowH;
-        });
-        y += pg;
+      if (it.type === 'toc') {
+        const size = fontSize * (it.level <= 1 ? 1 : 0.94);
+        const h = size * Math.max(1.2, lh);
+        const indent = Math.max(0, it.level - 1) * fontSize * 1.1;
+        ensure(h);
+        ops.push({ type: 'toc', y, size, indent, text: it.text, page: it.page });
+        y += h + pg * 0.15;
         return;
       }
 
-      if (it.kind === 'chart') {
-        const list = rows
-          .filter((r) => r.length >= 2 && String(r[0] || '').trim())
-          .map((r) => ({ label: String(r[0]), value: Number(String(r[1]).replace(/[^0-9.\-]/g, '')) || 0, display: String(r[1]), color: /^#[0-9a-f]{6}$/i.test(String(r[2] || '')) ? String(r[2]) : accent }));
-        if (!list.length) return;
-        const maxValue = Math.max(1, ...list.map((r) => Math.abs(r.value)));
-        const labelSize = Math.max(8, fontSize * 0.8);
-        const valueSize = Math.max(8, fontSize * 0.78);
-        const barH = Math.max(7, fontSize * 0.5);
-        const rowH = Math.max(26, fontSize * 1.95);
-        let labelW = 0;
-        list.forEach((r) => {
-          tmp.font = labelSize + 'px ' + font;
-          labelW = Math.max(labelW, tmp.measureText(r.label).width);
-        });
-        labelW = Math.min(maxW * 0.38, Math.max(52, labelW + 10));
-        let valueW = 0;
-        list.forEach((r) => {
-          tmp.font = 'bold ' + valueSize + 'px ' + font;
-          valueW = Math.max(valueW, tmp.measureText(r.display).width);
-        });
-        valueW = Math.min(maxW * 0.2, Math.max(34, valueW + 10));
-        const barX = margin + labelW + 8;
-        const barW = Math.max(36, maxW - labelW - valueW - 16);
-        pushTitle(rowH);
-        list.forEach((r) => {
-          ensure(rowH);
-          ops.push({
-            type: 'chart-row', y, x: margin, w: maxW, label: r.label, display: r.display,
-            pct: clamp(Math.abs(r.value) / maxValue, 0.02, 1), color: r.color,
-            labelSize, valueSize, barH, rowH, barX, barW, labelW, valueW
-          });
-          y += rowH;
-        });
-        y += pg;
-        return;
-      }
-
-      if (it.kind === 'timeline') {
-        const list = rows.filter((r) => (r[0] || r[1] || r[2]) && String(r[1] || r[0] || '').trim());
-        if (!list.length) return;
-        const dateSize = Math.max(7.5, fontSize * 0.7);
-        const titleSize = fontSize;
-        const detailSize = Math.max(8, fontSize * 0.8);
-        const dateColW = Math.min(maxW * 0.26, Math.max(52, fontSize * 4.2));
-        const lineX = margin + dateColW + 5;
-        const contentX = lineX + 15;
-        const contentW = Math.max(60, maxW - dateColW - 25);
-        const firstRowH = titleSize * 1.35 + fontSize * 0.7;
-        pushTitle(firstRowH);
-        list.forEach((r) => {
-          const date = String(r[0] || '');
-          const titleSegs = tpParseInline(String(r[1] || r[0] || ''), rules, { bold: true }, md, linkColor);
-          const titleLines = wrapSegs(titleSegs, titleSize, true, contentW);
-          const detailSegs = r[2] ? tpParseInline(String(r[2]), rules, {}, md, linkColor) : [];
-          const detailLines = detailSegs.length ? wrapSegs(detailSegs, detailSize, false, contentW) : [];
-          const rowH = titleLines.length * titleSize * 1.3
-            + (detailLines.length ? 4 + detailLines.length * detailSize * 1.35 : 0)
-            + fontSize * 0.7;
-          ensure(rowH);
-          ops.push({
-            type: 'timeline-row', y, x: margin, h: rowH, dateX: margin, date, dateSize,
-            lineX, contentX, titleLines, detailLines, titleSize, detailSize
-          });
-          y += rowH;
-        });
-        y += pg;
-        return;
-      }
-
-      if (it.kind === 'badges') {
-        const badges = rows.map((r) => r.join(' · ')).map((s) => s.trim()).filter(Boolean);
-        if (!badges.length) return;
-        const padX = Math.max(8, fontSize * 0.6);
-        const badgeH = Math.max(18, fontSize * 1.55);
-        const gap = Math.max(6, fontSize * 0.45);
-        const linesOfBadges = [];
-        let row = [], rowW = 0;
-        badges.forEach((b) => {
-          tmp.font = '600 ' + (fontSize * 0.78) + 'px ' + font;
-          const w = tmp.measureText(b).width + padX * 2;
-          if (row.length && rowW + w + gap > maxW) { linesOfBadges.push(row); row = []; rowW = 0; }
-          row.push(b); rowW += (row.length > 1 ? gap : 0) + w;
-        });
-        if (row.length) linesOfBadges.push(row);
-        const blockH = linesOfBadges.length * (badgeH + gap) - gap + pg;
-        pushTitle(fontSize * 1.4);
-        ensure(blockH);
-        ops.push({ type: 'badge-row', y, x: margin, w: maxW, badges: linesOfBadges, badgeH, padX, gap, color: accent });
-        y += blockH;
-        y += pg;
-        return;
-      }
-
-      if (it.kind === 'quote') {
-        let quoteText = '';
-        let author = '';
-        if (rows.length === 1 && rows[0].length >= 2) {
-          quoteText = String(rows[0][0] || '');
-          author = String(rows[0][1] || '');
-        } else {
-          quoteText = rows.map((r) => r.join(' ')).join(' ').trim();
+      if (it.type === 'image') {
+        const contentH = pageBottom - margin;
+        if (!it.img) {
+          const size = fontSize * 0.95;
+          const segs = tpParseInline(it.alt ? '[Image: ' + it.alt + ']' : '[Image unavailable]', rules, { italic: true, color: linkColor }, false, linkColor);
+          ensure(size * lh);
+          ops.push({ type: 'text', y, size, indent: 0, segs, bold: false, align: 'left', lastLine: true, prefix: '', prefixW: 0 });
+          y += size * lh + pg;
+          return;
         }
-        if (!quoteText) return;
-        const quoteSize = fontSize * 1.28;
-        const authorSize = Math.max(8, fontSize * 0.74);
-        const quoteSegs = tpParseInline(quoteText, rules, { italic: true }, md, linkColor);
-        const quoteW = Math.max(80, maxW - Math.max(28, fontSize * 2.4));
-        const quoteLines = wrapSegs(quoteSegs, quoteSize, false, quoteW);
-        const markSize = fontSize * 3.1;
-        const blockH = markSize * 0.72 + quoteLines.length * quoteSize * 1.4
-          + (author ? authorSize * 2.2 : 0) + fontSize * 1.3;
-        ensure(blockH);
-        ops.push({
-          type: 'pullquote', y, x: margin, w: maxW, h: blockH, lines: quoteLines, author,
-          quoteSize, authorSize, markSize, color: accent
-        });
-        y += blockH + pg;
+        const natW = it.img.naturalWidth || it.img.width || 1;
+        const natH = it.img.naturalHeight || it.img.height || 1;
+        const capSize = fontSize * 0.82;
+        const capH = it.alt ? capSize * 1.75 : 0;
+        const availH = Math.max(60, contentH - capH - pg);
+        let w = Math.min(maxW * (s.imgWidth / 100), Math.max(40, natW));
+        let h = w * (natH / natW);
+        if (h > availH) { h = availH; w = h * (natW / natH); }
+        if (w > maxW) { w = maxW; h = w * (natH / natW); }
+        ensure(h + capH + pg);
+        ops.push({ type: 'image', y, img: it.img, w, h, align: s.imgAlign, caption: it.alt || '', capSize });
+        y += h + capH + pg;
         return;
       }
 
-      y += pg;
-      return;
-    }
+      if (it.type === 'code') {
+        const cSize = Math.max(8, fontSize * 0.9);
+        const cH = cSize * 1.55;
+        y += cSize * 0.5;
+        (it.lines.length ? it.lines : ['']).forEach((codeLine) => {
+          const wrapped = wrapSegs([{ t: codeLine || ' ', code: true }], cSize, false, Math.max(40, maxW - 16));
+          wrapped.forEach((segLine) => {
+            ensure(cH);
+            ops.push({ type: 'code', y, size: cSize, indent: 0, segs: segLine });
+            y += cH;
+          });
+        });
+        y += cSize * 0.5 + pg * 0.5;
+        return;
+      }
 
-    if (it.type === 'heading') {
-      const scales = [2, 1.55, 1.3, 1.15, 1.06, 1];
-      const custom = it.style && it.style.size ? it.style.size : 1;
-      const size = fontSize * scales[it.level - 1] * headingScale * custom;
-      const h = size * Math.max(1.15, lh);
-      const segs = tpParseInline(it.text, rules, baseSegStyle(it.style), md, linkColor);
-      const wrapped = wrapSegs(segs, size, true, Math.max(40, maxW - it.indent));
+      if (it.type === 'table') {
+        const tSize = Math.max(8, fontSize * 0.92);
+        const cols = Math.max(1, it.header.length, ...it.rows.map((r) => r.length));
+        const allRows = [it.header, ...it.rows].map((r) => Array.from({ length: cols }, (_, i) => String(r[i] || '')));
+        const padX = 6, padY = 4;
+        const natural = Array(cols).fill(24);
+        allRows.forEach((r, ri) => {
+          r.forEach((c, ci) => {
+            tmp.font = (ri === 0 ? 'bold ' : '') + tSize + 'px ' + font;
+            natural[ci] = Math.max(natural[ci], Math.min(maxW * .55, tmp.measureText(c).width + padX * 2));
+          });
+        });
+        const totalNat = natural.reduce((a, b) => a + b, 0);
+        const scale = totalNat > maxW ? maxW / totalNat : 1;
+        const colW = natural.map((w) => Math.max(48, w * scale));
+        const totalW = colW.reduce((a, b) => a + b, 0);
+        if (totalW > maxW) { const k = maxW / totalW; for (let ci = 0; ci < cols; ci++) colW[ci] = Math.max(36, colW[ci] * k); }
+        const rowSegs = allRows.map((r, ri) => r.map((c) => tpParseInline(c, rules, ri === 0 ? { bold: true } : {}, md, linkColor)));
+        const rowLines = rowSegs.map((cells, ri) => cells.map((segs, ci) => wrapSegs(segs, tSize, ri === 0, Math.max(20, colW[ci] - padX * 2))));
+        const rowH = rowLines.map((lines) => Math.max(1, ...lines.map((l) => l.length)) * tSize * 1.35 + padY * 2);
+        y += tSize * 0.4;
+        ensure(rowH[0] + (rowH[1] || 0));
+        rowLines.forEach((cells, ri) => {
+          ensure(rowH[ri]);
+          ops.push({ type: 'table-row', y, x: margin, colW: [...colW], aligns: it.aligns, header: ri === 0, cells, height: rowH[ri], size: tSize, style: tableStyle, zebra: ri % 2 === 1 });
+          y += rowH[ri];
+        });
+        y += pg;
+        return;
+      }
+
+      if (it.type === 'heading') {
+        if (s.h1NewPage && it.level === 1 && ops.length) newPage();
+        const scales = [2, 1.55, 1.3, 1.15, 1.06, 1];
+        const custom = it.style && it.style.size ? it.style.size : 1;
+        const size = fontSize * scales[it.level - 1] * headingScale * custom;
+        const h = size * Math.max(1.15, lh);
+        const segs = tpParseInline(it.text, rules, baseSegStyle(it.style), md, linkColor);
+        const wrapped = wrapSegs(segs, size, true, Math.max(40, maxW - it.indent));
+        const keep = s.keepNext ? fontSize * 1.6 : 0;
+        ensure(h + keep);
+        heads.push({ level: it.level, text: tpPlainText(it.text), page: pages.length });
+        wrapped.forEach((segLine, wi) => {
+          ensure(h + (wi === wrapped.length - 1 ? fontSize * 0.2 + keep : 0));
+          ops.push({
+            type: 'text', y, size, indent: it.indent, segs: segLine, bold: true,
+            align: 'left', heading: headingStyle,
+            color: (it.style && it.style.color) || headingColor,
+            lastLine: wi === wrapped.length - 1
+          });
+          y += h;
+        });
+        y += fontSize * 0.45;
+        return;
+      }
+
+      if (it.type === 'callout') {
+        const cSize = fontSize * 0.96;
+        const cLh = cSize * lh;
+        const cPadX = 14, cPadY = 9;
+        const titleSize = Math.max(8, cSize * 0.8);
+        const innerW = Math.max(60, maxW - cPadX - 22);
+        const lineSets = it.lines.map((ln) => wrapSegs(tpParseInline(ln, rules, baseSegStyle(it.style), md, linkColor), cSize, false, innerW));
+        let boxH = cPadY + titleSize * 1.7 + 4 + cPadY * 0.5;
+        lineSets.forEach((ls) => { boxH += ls.length * cLh; });
+        boxH += cPadY;
+        y += fontSize * 0.35;
+        ensure(boxH);
+        const topY = y;
+        ops.push({ type: 'callout-head', y: topY, height: boxH, kind: it.kind, title: it.title, size: titleSize });
+        let ty = topY + cPadY + titleSize * 1.7;
+        lineSets.forEach((ls) => {
+          ls.forEach((segLine, li) => {
+            ops.push({
+              type: 'text', y: ty, size: cSize, indent: cPadX + 4, quote: false,
+              segs: segLine, bold: false, align: 'left',
+              prefix: '', prefixW: 0, lastLine: li === ls.length - 1
+            });
+            ty += cLh;
+          });
+        });
+        y = topY + boxH + pg;
+        return;
+      }
+
+      const size = fontSize * (it.style && it.style.size ? it.style.size : 1);
+      const lineH = size * lh;
+      const baseBold = !!(it.style && it.style.bold);
+      let paraText = String(it.text || '');
+      let capCh = '';
+      if (dropCap && !dropDone && it.type === 'p' && /^[A-Za-z0-9\u00C0-\u024F]/.test(paraText) && paraText.length > 2) {
+        capCh = paraText[0];
+        paraText = paraText.slice(1);
+        dropDone = true;
+      }
+      const segs = tpParseInline(paraText, rules, baseSegStyle(it.style), md, linkColor);
+      const isQuote = it.type === 'quote';
+      const quoteIndent = isQuote ? 14 : 0;
+      const prefix = it.type === 'list' ? String(it.marker || '') + ' ' : '';
+      tmp.font = (baseBold ? 'bold ' : '') + size + 'px ' + font;
+      const prefixW = prefix ? tmp.measureText(prefix).width : 0;
+      const baseIndent = it.indent || 0;
+      let capSize = 0, capW = 0, capLines = 0;
+      if (capCh) {
+        capSize = size * 2.9;
+        capLines = Math.max(1, Math.round(capSize / lineH));
+        tmp.font = 'bold ' + capSize + 'px ' + font;
+        capW = tmp.measureText(capCh).width + size * 0.3;
+      }
+      const avail = maxW - baseIndent - quoteIndent - prefixW;
+      const wrapped = wrapSegs(segs, size, baseBold, (li) => Math.max(30, avail - (li < capLines ? capW : 0)));
       wrapped.forEach((segLine, wi) => {
-        ensure(h + fontSize * 0.2);
+        ensure(wi === 0 ? Math.max(lineH, capCh ? capSize + size * 0.15 : lineH) : lineH);
+        if (wi === 0 && capCh) {
+          ops.push({ type: 'dropcap', ch: capCh, y, size: capSize, color: headingColor });
+        }
         ops.push({
-          type: 'text', y, size, indent: it.indent, segs: segLine, bold: true,
-          align: 'left', heading: headingStyle,
-          color: (it.style && it.style.color) || headingColor,
+          type: 'text', y, size, indent: baseIndent + (capCh && wi < capLines ? capW : 0), quote: isQuote,
+          segs: segLine, bold: baseBold, color: it.style && it.style.color,
+          prefix: wi === 0 ? prefix : '', prefixW, align,
           lastLine: wi === wrapped.length - 1
         });
-        y += h;
+        y += lineH;
       });
-      y += fontSize * 0.45;
-      return;
-    }
-
-    if (it.type === 'callout') {
-      const cSize = fontSize * 0.96;
-      const cLh = cSize * lh;
-      const cPadX = 14, cPadY = 9;
-      const titleSize = Math.max(8, cSize * 0.8);
-      const innerW = Math.max(60, maxW - cPadX - 22);
-      const lineSets = it.lines.map((ln) => wrapSegs(tpParseInline(ln, rules, baseSegStyle(it.style), md, linkColor), cSize, false, innerW));
-      let boxH = cPadY + titleSize * 1.7 + 4 + cPadY * 0.5;
-      lineSets.forEach((ls) => { boxH += ls.length * cLh; });
-      boxH += cPadY;
-      y += fontSize * 0.35;
-      ensure(boxH);
-      const topY = y;
-      ops.push({ type: 'callout-head', y: topY, height: boxH, kind: it.kind, title: it.title, size: titleSize });
-      let ty = topY + cPadY + titleSize * 1.7;
-      lineSets.forEach((ls) => {
-        ls.forEach((segLine, li) => {
-          ops.push({
-            type: 'text', y: ty, size: cSize, indent: cPadX + 4, quote: false,
-            segs: segLine, bold: false, align: 'left',
-            prefix: '', prefixW: 0, lastLine: li === ls.length - 1
-          });
-          ty += cLh;
-        });
-      });
-      y = topY + boxH + pg;
-      return;
-    }
-
-    const size = fontSize * (it.style && it.style.size ? it.style.size : 1);
-    const lineH = size * lh;
-    const baseBold = !!(it.style && it.style.bold);
-    let paraText = String(it.text || '');
-    let capCh = '';
-    if (dropCap && !dropDone && it.type === 'p' && /^[A-Za-z0-9\u00C0-\u024F]/.test(paraText) && paraText.length > 2) {
-      capCh = paraText[0];
-      paraText = paraText.slice(1);
-      dropDone = true;
-    }
-    const segs = tpParseInline(paraText, rules, baseSegStyle(it.style), md, linkColor);
-    const isQuote = it.type === 'quote';
-    const isTask = it.type === 'list' && !!it.task;
-    const quoteIndent = isQuote ? 14 : 0;
-    const prefix = it.type === 'list' && !isTask ? String(it.marker || '') + ' ' : '';
-    tmp.font = (baseBold ? 'bold ' : '') + size + 'px ' + font;
-    const markerW = prefix ? tmp.measureText(prefix).width : 0;
-    const taskGap = isTask ? Math.max(14, size * 1.05) : 0;
-    const prefixW = markerW + taskGap;
-    const baseIndent = it.indent || 0;
-    const paraIndent = it.type === 'p' ? firstIndent : 0;
-    let capSize = 0, capW = 0, capLines = 0;
-    if (capCh) {
-      capSize = size * 2.9;
-      capLines = Math.max(1, Math.round(capSize / lineH));
-      tmp.font = 'bold ' + capSize + 'px ' + font;
-      capW = tmp.measureText(capCh).width + size * 0.3;
-    }
-    const avail = maxW - baseIndent - quoteIndent - prefixW;
-    const wrapped = wrapSegs(segs, size, baseBold, (li) => Math.max(30, avail - (li === 0 ? paraIndent : 0) - (li < capLines ? capW : 0)));
-    wrapped.forEach((segLine, wi) => {
-      ensure(wi === 0 ? Math.max(lineH, capCh ? capSize + size * 0.15 : lineH) : lineH);
-      if (wi === 0 && capCh) {
-        ops.push({ type: 'dropcap', ch: capCh, y, size: capSize, color: headingColor });
-      }
-      ops.push({
-        type: 'text', y, size, indent: baseIndent + (wi === 0 ? paraIndent : 0) + (capCh && wi < capLines ? capW : 0), quote: isQuote,
-        segs: segLine, bold: baseBold, color: it.style && it.style.color,
-        prefix: wi === 0 ? prefix : '', prefixW, task: wi === 0 ? it.task : '', align,
-        lastLine: wi === wrapped.length - 1
-      });
-      y += lineH;
+      y += it.type === 'list' ? pg * 0.55 : pg;
     });
-    y += it.type === 'list' ? pg * 0.55 : pg;
-  });
-  if (ops.length) pages.push(ops);
-  if (!pages.length) pages.push([]);
+    if (ops.length) pages.push(ops);
+    if (!pages.length) pages.push([]);
+    return { pages, heads };
+  };
+
+  /* ---- table of contents (iterated so page numbers settle) ---- */
+  const content = paginate(items);
+  let heads = content.heads;
+  if (s.toc) {
+    let tocItems = tpBuildTocItems(heads, s.tocDepth);
+    for (let pass = 0; pass < 4 && tocItems.length; pass++) {
+      const combined = paginate([...tocItems, ...items]);
+      const stable = combined.heads.length === heads.length && combined.heads.every((hh, i) => hh.page === heads[i].page);
+      heads = combined.heads;
+      content.pages = combined.pages;
+      if (stable) break;
+      tocItems = tpBuildTocItems(heads, s.tocDepth);
+    }
+  }
+
+  // A cover-only document should not get a trailing blank body page.
+  if (!String(cleanText).trim()) content.pages = [];
+
+  const coverCount = s.cover.enabled ? 1 : 0;
+  const pages = [];
+  if (s.cover.enabled) pages.push({ cover: true });
+  content.pages.forEach((pageOps) => pages.push({ ops: pageOps }));
+  if (!pages.length) pages.push({ ops: [] });
+  const numberedTotal = pages.length - coverCount;
 
   /* ---- draw ---- */
   const out = document.getElementById('util-tp-out');
@@ -19413,11 +19564,119 @@ async function utilTextPaper() {
   out.innerHTML = '';
   const shadowCss = shadow === 'hard' ? '8px 8px 0 rgba(0,0,0,.35)' : shadow === 'soft' ? '0 10px 30px rgba(0,0,0,.25)' : 'none';
   const canvases = [];
-
-  const todayStr = new Date().toLocaleDateString();
   const darkPaper = tpLum(pcolor) < 0.5;
 
-  pages.forEach((pageOps, pi) => {
+  const drawTexture = (ctx) => {
+    const gridCol = darkPaper ? 'rgba(255,255,255,.09)' : 'rgba(0,0,0,.065)';
+    const gridColStrong = darkPaper ? 'rgba(255,255,255,.18)' : 'rgba(0,0,0,.13)';
+    const innerTop = margin * 0.55, innerBot = H - margin * 0.55;
+    ctx.save();
+    ctx.lineWidth = 1;
+    if (texture === 'ruled') {
+      const step = Math.max(16, Math.round(fontSize * lh));
+      ctx.strokeStyle = gridCol;
+      for (let ly = Math.round(margin); ly <= innerBot; ly += step) {
+        ctx.beginPath(); ctx.moveTo(margin * 0.55, ly + .5); ctx.lineTo(W - margin * 0.55, ly + .5); ctx.stroke();
+      }
+    } else if (texture === 'legalpad') {
+      const step = Math.max(18, Math.round(fontSize * lh));
+      ctx.globalAlpha = 0.06;
+      ctx.fillStyle = '#f5c542';
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = darkPaper ? 'rgba(147,197,253,.28)' : 'rgba(59,130,246,.32)';
+      for (let ly = Math.round(margin); ly <= innerBot; ly += step) {
+        ctx.beginPath(); ctx.moveTo(margin * 0.42, ly + .5); ctx.lineTo(W - margin * 0.4, ly + .5); ctx.stroke();
+      }
+      const mx = Math.max(38, margin * 0.72);
+      ctx.strokeStyle = 'rgba(239,68,68,.42)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(mx, margin * 0.25); ctx.lineTo(mx, H - margin * 0.25); ctx.stroke();
+    } else if (texture === 'graph') {
+      const step = 22;
+      for (let k = 0, lx = margin * 0.55; lx <= W - margin * 0.55; lx += step, k++) {
+        ctx.strokeStyle = k % 5 === 0 ? gridColStrong : gridCol;
+        ctx.beginPath(); ctx.moveTo(lx + .5, innerTop); ctx.lineTo(lx + .5, innerBot); ctx.stroke();
+      }
+      for (let k = 0, ly = innerTop; ly <= innerBot; ly += step, k++) {
+        ctx.strokeStyle = k % 5 === 0 ? gridColStrong : gridCol;
+        ctx.beginPath(); ctx.moveTo(margin * 0.55, ly + .5); ctx.lineTo(W - margin * 0.55, ly + .5); ctx.stroke();
+      }
+    } else if (texture === 'dots') {
+      const step = 24;
+      ctx.fillStyle = gridColStrong;
+      for (let ly = innerTop; ly <= innerBot; ly += step) {
+        for (let lx = margin * 0.55; lx <= W - margin * 0.55; lx += step) ctx.fillRect(lx, ly, 1.6, 1.6);
+      }
+    } else if (texture === 'parchment') {
+      ctx.globalAlpha = darkPaper ? 0.035 : 0.05;
+      ctx.fillStyle = '#a9784f';
+      for (let i = 0; i < 90; i++) {
+        const r = 10 + Math.random() * 55;
+        ctx.beginPath();
+        ctx.arc(Math.random() * W, Math.random() * H, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      const grd = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.24, W / 2, H / 2, Math.max(W, H) * 0.72);
+      grd.addColorStop(0, 'rgba(0,0,0,0)');
+      grd.addColorStop(1, darkPaper ? 'rgba(0,0,0,.34)' : 'rgba(96,62,24,.16)');
+      ctx.fillStyle = grd;
+      ctx.fillRect(0, 0, W, H);
+    } else if (texture === 'grain') {
+      ctx.fillStyle = darkPaper ? 'rgba(255,255,255,.05)' : 'rgba(0,0,0,.045)';
+      for (let i = 0; i < 14000; i++) ctx.fillRect(Math.random() * W, Math.random() * H, 1, 1);
+    }
+    ctx.restore();
+  };
+
+  const drawCover = (ctx) => {
+    const cv = s.cover;
+    const cx = W / 2;
+    let cursor = H * 0.24;
+    ctx.save();
+    if (coverImg && coverImg.naturalWidth) {
+      const maxLogoW = maxW * 0.42, maxLogoH = H * 0.18;
+      let lw = coverImg.naturalWidth, lh = coverImg.naturalHeight;
+      const k = Math.min(maxLogoW / lw, maxLogoH / lh, 1);
+      lw *= k; lh *= k;
+      ctx.drawImage(coverImg, cx - lw / 2, cursor, lw, lh);
+      cursor += lh + 26;
+    }
+    const title = cv.title || docTitle;
+    const titleSize = Math.min(fontSize * 3.2, W / 11);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = headingColor;
+    ctx.font = 'bold ' + titleSize + 'px ' + font;
+    tpWrapPlain(ctx, title, maxW * 0.86).forEach((ln) => { ctx.fillText(ln, cx, cursor); cursor += titleSize * 1.16; });
+    cursor += 12;
+    ctx.strokeStyle = tcolor;
+    ctx.globalAlpha = 0.3;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - maxW * 0.18, cursor + .5);
+    ctx.lineTo(cx + maxW * 0.18, cursor + .5);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    cursor += titleSize * 0.95;
+    if (cv.subtitle) {
+      const subSize = fontSize * 1.25;
+      ctx.font = subSize + 'px ' + font;
+      ctx.fillStyle = tcolor;
+      tpWrapPlain(ctx, cv.subtitle, maxW * 0.78).forEach((ln) => { ctx.fillText(ln, cx, cursor); cursor += subSize * 1.4; });
+    }
+    const footSize = fontSize * 1.02;
+    ctx.font = footSize + 'px ' + font;
+    ctx.fillStyle = tcolor;
+    ctx.globalAlpha = 0.85;
+    let fy = H - margin * 1.6;
+    if (cv.date) { ctx.fillText(cv.date, cx, fy); fy -= footSize * 1.7; }
+    if (cv.author) ctx.fillText(cv.author, cx, fy);
+    ctx.restore();
+  };
+
+  pages.forEach((page, pi) => {
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(W * exportScale));
     canvas.height = Math.max(1, Math.round(H * exportScale));
@@ -19428,43 +19687,9 @@ async function utilTextPaper() {
     ctx.fillStyle = darkPaper ? 'rgba(255,255,255,' + (0.02 * textureStrength) + ')' : 'rgba(0,0,0,' + (0.02 * textureStrength) + ')';
     for (let i = 0; i < Math.round(2000 * textureStrength); i++) ctx.fillRect(Math.random() * W, Math.random() * H, 1, 1);
 
-    const gridBase = darkPaper ? '255,255,255' : '0,0,0';
-    const gridCol = 'rgba(' + gridBase + ',' + (0.065 * textureStrength) + ')';
-    const gridColStrong = 'rgba(' + gridBase + ',' + (0.13 * textureStrength) + ')';
-    const innerTop = margin * 0.55, innerBot = H - margin * 0.55;
-    if (textureStrength > 0 && (texture === 'ruled' || texture === 'graph' || texture === 'dots' || texture === 'grain')) {
-      ctx.save();
-      ctx.lineWidth = 1;
-      if (texture === 'ruled') {
-        const step = Math.max(16, Math.round(fontSize * lh));
-        ctx.strokeStyle = gridCol;
-        for (let ly = Math.round(margin); ly <= innerBot; ly += step) {
-          ctx.beginPath(); ctx.moveTo(margin * 0.55, ly + .5); ctx.lineTo(W - margin * 0.55, ly + .5); ctx.stroke();
-        }
-      } else if (texture === 'graph') {
-        const step = 22;
-        for (let k = 0, lx = margin * 0.55; lx <= W - margin * 0.55; lx += step, k++) {
-          ctx.strokeStyle = k % 5 === 0 ? gridColStrong : gridCol;
-          ctx.beginPath(); ctx.moveTo(lx + .5, innerTop); ctx.lineTo(lx + .5, innerBot); ctx.stroke();
-        }
-        for (let k = 0, ly = innerTop; ly <= innerBot; ly += step, k++) {
-          ctx.strokeStyle = k % 5 === 0 ? gridColStrong : gridCol;
-          ctx.beginPath(); ctx.moveTo(margin * 0.55, ly + .5); ctx.lineTo(W - margin * 0.55, ly + .5); ctx.stroke();
-        }
-      } else if (texture === 'dots') {
-        const step = 24;
-        ctx.fillStyle = gridColStrong;
-        for (let ly = innerTop; ly <= innerBot; ly += step) {
-          for (let lx = margin * 0.55; lx <= W - margin * 0.55; lx += step) ctx.fillRect(lx, ly, 1.6, 1.6);
-        }
-      } else {
-        ctx.fillStyle = darkPaper ? 'rgba(255,255,255,' + (0.05 * textureStrength) + ')' : 'rgba(0,0,0,' + (0.045 * textureStrength) + ')';
-        for (let i = 0; i < Math.round(14000 * textureStrength); i++) ctx.fillRect(Math.random() * W, Math.random() * H, 1, 1);
-      }
-      ctx.restore();
-    }
+    drawTexture(ctx);
 
-    if (frame !== 'none') {
+    if (frame !== 'none' && !page.cover) {
       const inset = Math.max(12, margin * 0.36);
       ctx.save();
       ctx.strokeStyle = tcolor;
@@ -19489,542 +19714,308 @@ async function utilTextPaper() {
       ctx.restore();
     }
 
-    const hfSize = Math.max(8, Math.round(fontSize * 0.72));
-    const hfSub = (s) => String(s || '')
-      .replace(/\{page\}/gi, String(pi + 1))
-      .replace(/\{pages\}/gi, String(pages.length))
-      .replace(/\{date\}/gi, todayStr);
-    ctx.save();
-    ctx.font = hfSize + 'px ' + font;
-    ctx.fillStyle = tcolor;
-    ctx.globalAlpha = 0.6;
-    const hfPad = Math.max(11, margin * 0.42);
-    if (String(headerText).trim()) {
-      ctx.textAlign = 'left'; ctx.textBaseline = 'top';
-      ctx.fillText(hfSub(headerText), margin, hfPad);
-    }
-    if (String(footerText).trim()) {
-      ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
-      ctx.fillText(hfSub(footerText), margin, H - hfPad);
-    }
-    if (pageNums !== 'none') {
-      const label = pageNums === 'x-of-y' ? (pi + 1) + ' / ' + pages.length : 'Page ' + (pi + 1) + ' of ' + pages.length;
-      ctx.globalAlpha = 0.7;
-      if (pageNums === 'top-right') {
-        ctx.textAlign = 'right'; ctx.textBaseline = 'top';
-        ctx.fillText(label, W - margin, hfPad);
-      } else if (pageNums === 'bottom-right') {
-        ctx.textAlign = 'right'; ctx.textBaseline = 'alphabetic';
-        ctx.fillText(label, W - margin, H - hfPad);
-      } else if (pageNums === 'bottom-left') {
-        ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
-        ctx.fillText(label, margin, H - hfPad);
-      } else {
-        ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
-        ctx.fillText(label, W / 2, H - hfPad);
-      }
-    }
-    ctx.restore();
-
-    if (watermark) {
+    if (page.cover) {
+      drawCover(ctx);
+    } else {
+      const printedPage = s.cover.enabled ? pi : pi + 1;
+      const hfSize = Math.max(8, Math.round(fontSize * 0.72));
+      const hfSub = (str) => String(str || '')
+        .replace(/\{page\}/gi, String(printedPage))
+        .replace(/\{pages\}/gi, String(numberedTotal))
+        .replace(/\{date\}/gi, todayStr)
+        .replace(/\{title\}/gi, docTitle);
       ctx.save();
-      ctx.globalAlpha = 0.08;
-      ctx.font = (fontSize * 2) + 'px ' + font;
+      ctx.font = hfSize + 'px ' + font;
       ctx.fillStyle = tcolor;
-      ctx.translate(W / 2, H / 2);
-      ctx.rotate(-Math.PI / 6);
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(watermark, 0, 0);
+      ctx.globalAlpha = 0.6;
+      const hfPad = Math.max(11, margin * 0.42);
+      if (String(headerText).trim()) {
+        ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+        ctx.fillText(hfSub(headerText), margin, hfPad);
+      }
+      if (String(footerText).trim()) {
+        ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+        ctx.fillText(hfSub(footerText), margin, H - hfPad);
+      }
+      if (pageNums !== 'none') {
+        const label = pageNums === 'x-of-y' ? printedPage + ' / ' + numberedTotal : 'Page ' + printedPage + ' of ' + numberedTotal;
+        ctx.globalAlpha = 0.7;
+        if (pageNums === 'top-right') {
+          ctx.textAlign = 'right'; ctx.textBaseline = 'top';
+          ctx.fillText(label, W - margin, hfPad);
+        } else if (pageNums === 'bottom-right') {
+          ctx.textAlign = 'right'; ctx.textBaseline = 'alphabetic';
+          ctx.fillText(label, W - margin, H - hfPad);
+        } else if (pageNums === 'bottom-left') {
+          ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+          ctx.fillText(label, margin, H - hfPad);
+        } else {
+          ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+          ctx.fillText(label, W / 2, H - hfPad);
+        }
+      }
       ctx.restore();
-    }
 
-    pageOps.forEach((op) => {
-      if (op.type === 'directive-title') {
+      if (watermark) {
         ctx.save();
-        ctx.textBaseline = 'top';
-        ctx.font = 'bold ' + op.size + 'px ' + font;
-        ctx.fillStyle = op.color || accent;
-        const label = String(op.text || '').toUpperCase();
-        ctx.fillText(label, margin, op.y);
-        const tw = ctx.measureText(label).width;
-        ctx.globalAlpha = 0.35;
-        ctx.fillRect(margin, op.y + op.size * 1.28, Math.max(18, Math.min(maxW, tw)), Math.max(1, op.size * 0.08));
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'stat-card') {
-        const pad = Math.max(9, fontSize * 0.7);
-        ctx.save();
-        tpRoundRect(ctx, op.x, op.y, op.w, op.h, 8);
-        ctx.fillStyle = tpHexA(accent, darkPaper ? 0.12 : 0.05);
-        ctx.fill();
-        ctx.strokeStyle = tpHexA(accent, darkPaper ? 0.32 : 0.2);
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = tpHexA(accent, 0.9);
-        ctx.fillRect(op.x + 1, op.y + pad * 0.5, Math.max(2, fontSize * 0.16), Math.max(8, op.h - pad));
-        ctx.beginPath();
-        ctx.rect(op.x + pad * 0.6, op.y, op.w - pad * 0.6, op.h);
-        ctx.clip();
-        ctx.textBaseline = 'top';
-        let ty = op.y + pad;
-        ctx.save();
-        ctx.globalAlpha = 0.6;
-        drawRichLine(ctx, op.labelSegs, op.x + pad, ty, op.labelSize, tcolor);
-        ctx.restore();
-        ty += op.labelSize * 1.25 + 4;
-        drawRichLine(ctx, op.valueSegs, op.x + pad, ty, op.valueSize, headingColor);
-        ty += op.valueSize * 1.1 + 5;
-        const noteColor = /^[+\-−]/.test(op.note || '') ? accent : tcolor;
-        op.noteLines.forEach((line) => {
-          ctx.save();
-          if (noteColor === tcolor) ctx.globalAlpha = 0.68;
-          drawRichLine(ctx, line, op.x + pad, ty, op.noteSize, noteColor);
-          ctx.restore();
-          ty += op.noteH;
-        });
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'progress') {
-        const trackY = op.y + op.labelSize * 1.35;
-        ctx.save();
-        ctx.textBaseline = 'top';
-        ctx.beginPath();
-        ctx.rect(op.x, op.y, Math.max(30, op.w - 64), op.labelSize * 1.5);
-        ctx.clip();
-        drawRichLine(ctx, op.labelSegs, op.x, op.y, op.labelSize, tcolor);
-        ctx.restore();
-        ctx.save();
-        ctx.textBaseline = 'top';
-        ctx.font = 'bold ' + op.labelSize + 'px ' + font;
-        ctx.fillStyle = op.color;
-        ctx.textAlign = 'right';
-        ctx.fillText(op.pctLabel, op.x + op.w, op.y);
-        ctx.textAlign = 'left';
-        ctx.fillStyle = tpHexA(tcolor, darkPaper ? 0.18 : 0.12);
-        tpRoundRect(ctx, op.x, trackY, op.w, op.barH, op.barH / 2);
-        ctx.fill();
-        if (op.pct > 0.5) {
-          ctx.fillStyle = op.color;
-          tpRoundRect(ctx, op.x, trackY, Math.max(op.barH, op.w * op.pct / 100), op.barH, op.barH / 2);
-          ctx.fill();
-        }
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'chart-row') {
-        const centerY = op.y + op.rowH / 2;
-        const barY = centerY - op.barH / 2;
-        ctx.save();
-        ctx.textBaseline = 'middle';
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(op.x, op.y, Math.max(20, op.labelW - 8), op.rowH);
-        ctx.clip();
-        ctx.font = op.labelSize + 'px ' + font;
+        ctx.globalAlpha = Math.max(0.01, s.wmOpacity / 100);
+        ctx.font = (fontSize * 2) + 'px ' + font;
         ctx.fillStyle = tcolor;
-        ctx.fillText(op.label, op.x, centerY);
-        ctx.restore();
-        ctx.fillStyle = tpHexA(tcolor, darkPaper ? 0.2 : 0.11);
-        tpRoundRect(ctx, op.barX, barY, op.barW, op.barH, op.barH / 2);
-        ctx.fill();
-        ctx.fillStyle = op.color;
-        tpRoundRect(ctx, op.barX, barY, Math.max(op.barH, op.barW * op.pct), op.barH, op.barH / 2);
-        ctx.fill();
-        ctx.font = 'bold ' + op.valueSize + 'px ' + font;
-        ctx.fillStyle = op.color;
-        ctx.textAlign = 'right';
-        ctx.fillText(op.display, op.x + op.w, centerY);
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'timeline-row') {
-        ctx.save();
-        ctx.textBaseline = 'top';
-        ctx.strokeStyle = tpHexA(tcolor, darkPaper ? 0.26 : 0.18);
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(op.lineX + 0.5, op.y + 4);
-        ctx.lineTo(op.lineX + 0.5, op.y + op.h - 4);
-        ctx.stroke();
-        ctx.fillStyle = accent;
-        ctx.beginPath();
-        ctx.arc(op.lineX + 0.5, op.y + 8, Math.max(3, fontSize * 0.22), 0, Math.PI * 2);
-        ctx.fill();
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(op.dateX, op.y, Math.max(20, op.lineX - op.dateX - 8), op.h);
-        ctx.clip();
-        ctx.font = op.dateSize + 'px ' + font;
-        ctx.globalAlpha = 0.6;
-        ctx.fillStyle = tcolor;
-        ctx.fillText(op.date, op.dateX, op.y + 1);
-        ctx.restore();
-        let ty = op.y;
-        op.titleLines.forEach((line) => {
-          drawRichLine(ctx, line, op.contentX, ty, op.titleSize, headingColor);
-          ty += op.titleSize * 1.3;
-        });
-        if (op.detailLines.length) ty += 4;
-        op.detailLines.forEach((line) => {
-          ctx.save();
-          ctx.globalAlpha = 0.82;
-          drawRichLine(ctx, line, op.contentX, ty, op.detailSize, tcolor);
-          ctx.restore();
-          ty += op.detailSize * 1.35;
-        });
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'pullquote') {
-        ctx.save();
+        ctx.translate(W / 2, H / 2);
+        ctx.rotate(-Math.PI / 6);
         ctx.textAlign = 'center';
-        ctx.textBaseline = 'top';
-        ctx.fillStyle = tpHexA(op.color, 0.3);
-        ctx.font = 'bold ' + op.markSize + 'px ' + font;
-        ctx.fillText('“', margin + maxW / 2, op.y - op.markSize * 0.18);
-        let qy = op.y + op.markSize * 0.72;
-        op.lines.forEach((line) => {
-          const lw = measureSegs(line, op.quoteSize, false);
-          drawRichLine(ctx, line, margin + maxW / 2 - lw / 2, qy, op.quoteSize, tcolor);
-          qy += op.quoteSize * 1.4;
-        });
-        if (op.author) {
-          ctx.font = 'bold ' + op.authorSize + 'px ' + font;
-          ctx.fillStyle = op.color;
-          ctx.fillText('— ' + op.author, margin + maxW / 2, qy + op.authorSize * 0.45);
-        }
-        ctx.textAlign = 'left';
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'image') {
-        ctx.save();
-        if (op.img) {
-          ctx.drawImage(op.img, op.x, op.y, op.w, op.h);
-          ctx.strokeStyle = tpHexA(tcolor, 0.25);
-          ctx.lineWidth = 1;
-          ctx.strokeRect(op.x + 0.5, op.y + 0.5, op.w - 1, op.h - 1);
-        } else {
-          ctx.fillStyle = tpHexA(tcolor, 0.08);
-          ctx.fillRect(op.x, op.y, op.w, op.h);
-          ctx.strokeStyle = tpHexA(tcolor, 0.25);
-          ctx.lineWidth = 1;
-          ctx.strokeRect(op.x + 0.5, op.y + 0.5, op.w - 1, op.h - 1);
-          ctx.textBaseline = 'middle';
-          ctx.textAlign = 'center';
-          ctx.font = Math.max(9, fontSize * 0.8) + 'px ' + font;
-          ctx.fillStyle = tcolor;
-          ctx.globalAlpha = 0.55;
-          ctx.fillText('Image unavailable', op.x + op.w / 2, op.y + op.h / 2);
-          ctx.textAlign = 'left';
-        }
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'image-caption') {
-        ctx.save();
-        ctx.textBaseline = 'top';
-        ctx.textAlign = 'center';
-        ctx.font = op.size + 'px ' + font;
-        ctx.fillStyle = tcolor;
-        ctx.globalAlpha = 0.62;
-        ctx.fillText(op.text, margin + maxW / 2, op.y);
-        ctx.textAlign = 'left';
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'badge-row') {
-        ctx.save();
         ctx.textBaseline = 'middle';
-        let by = op.y;
-        op.badges.forEach((row) => {
-          let bx = op.x;
-          row.forEach((badge) => {
-            tmp.font = '600 ' + (fontSize * 0.78) + 'px ' + font;
-            const tw = tmp.measureText(badge).width;
-            const bw = tw + op.padX * 2;
-            tpRoundRect(ctx, bx, by, bw, op.badgeH, op.badgeH / 2);
-            ctx.fillStyle = tpHexA(op.color, darkPaper ? 0.22 : 0.12);
-            ctx.fill();
-            ctx.strokeStyle = tpHexA(op.color, 0.45);
-            ctx.lineWidth = 1;
-            ctx.stroke();
-            ctx.font = '600 ' + (fontSize * 0.78) + 'px ' + font;
-            ctx.fillStyle = op.color;
-            ctx.fillText(badge, bx + op.padX, by + op.badgeH / 2);
-            bx += bw + op.gap;
-          });
-          by += op.badgeH + op.gap;
-        });
+        ctx.fillText(watermark, 0, 0);
         ctx.restore();
-        return;
       }
 
-      if (op.type === 'dropcap') {
-        ctx.save();
-        ctx.textBaseline = 'top';
-        ctx.fillStyle = op.color || headingColor;
-        ctx.font = 'bold ' + op.size + 'px ' + font;
-        ctx.fillText(op.ch, margin, op.y - op.size * 0.04);
-        ctx.restore();
-        return;
-      }
+      (page.ops || []).forEach((op) => {
+        if (op.type === 'dropcap') {
+          ctx.save();
+          ctx.textBaseline = 'top';
+          ctx.fillStyle = op.color || headingColor;
+          ctx.font = 'bold ' + op.size + 'px ' + font;
+          ctx.fillText(op.ch, margin, op.y - op.size * 0.04);
+          ctx.restore();
+          return;
+        }
 
-      if (op.type === 'callout-head') {
-        const tone = TP_CALLOUT_ACCENT[op.kind] || '#3b82f6';
-        ctx.save();
-        if (calloutStyle !== 'minimal') tpRoundRect(ctx, margin, op.y, maxW, op.height, 7);
-        if (calloutStyle === 'tinted') {
+        if (op.type === 'callout-head') {
+          const accent = TP_CALLOUT_ACCENT[op.kind] || '#3b82f6';
+          ctx.save();
+          tpRoundRect(ctx, margin, op.y, maxW, op.height, 7);
           ctx.globalAlpha = 0.11;
-          ctx.fillStyle = tone;
-          ctx.fill();
-        } else if (calloutStyle === 'outline') {
-          ctx.globalAlpha = 0.5;
-          ctx.strokeStyle = tone;
-          ctx.lineWidth = 1;
-          ctx.stroke();
-        }
-        ctx.globalAlpha = 1;
-        ctx.fillStyle = tone;
-        ctx.fillRect(margin, op.y + 1.5, calloutStyle === 'minimal' ? 2 : 3.5, op.height - 3);
-        ctx.globalAlpha = 0.95;
-        ctx.textBaseline = 'top';
-        ctx.font = 'bold ' + op.size + 'px ' + font;
-        ctx.fillText(String(op.title || '').toUpperCase(), margin + 14, op.y + 9);
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'hr') {
-        const st = op.style || 'solid';
-        ctx.save();
-        ctx.strokeStyle = tcolor;
-        ctx.globalAlpha = 0.32;
-        ctx.lineWidth = st === 'thick' ? 3 : 1;
-        if (st === 'dashed') ctx.setLineDash([9, 5]);
-        else if (st === 'dotted') ctx.setLineDash([2, 5]);
-        ctx.beginPath();
-        const ly = Math.round(op.y + fontSize * 0.4);
-        if (st === 'double') {
-          ctx.moveTo(margin, ly + .5); ctx.lineTo(W - margin, ly + .5);
-          ctx.moveTo(margin, ly + 4.5); ctx.lineTo(W - margin, ly + 4.5);
-        } else {
-          ctx.moveTo(margin, ly + .5);
-          ctx.lineTo(W - margin, ly + .5);
-        }
-        ctx.stroke();
-        if (op.label) {
-          ctx.save();
-          ctx.textBaseline = 'middle';
-          ctx.textAlign = 'center';
-          ctx.font = 'bold ' + Math.max(9, fontSize * 0.78) + 'px ' + font;
-          const tw = ctx.measureText(op.label).width;
-          ctx.fillStyle = pcolor;
-          ctx.fillRect(W / 2 - tw / 2 - 9, ly - fontSize * 0.62, tw + 18, fontSize * 1.24);
-          ctx.fillStyle = tcolor;
-          ctx.fillText(op.label, W / 2, ly);
-          ctx.restore();
-        }
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'table-row') {
-        const totalW = op.colW.reduce((a, b) => a + b, 0);
-        const tStyle = op.style || 'grid';
-        const padX = tableDense === 'compact' ? 4 : tableDense === 'airy' ? 9 : 6;
-        const padY = tableDense === 'compact' ? 2 : tableDense === 'airy' ? 7 : 4;
-        const border = tpHexA(tableColor, darkPaper ? 0.48 : 0.34);
-        const soft = tpHexA(tableColor, darkPaper ? 0.24 : 0.16);
-        ctx.save();
-        ctx.textBaseline = 'top';
-        let bg = 'transparent';
-        if (op.header) bg = tpHexA(tableColor, darkPaper ? 0.3 : 0.15);
-        else if (tStyle === 'zebra' && op.zebra) bg = tpHexA(tableColor, 0.07);
-        else if (tStyle === 'grid') bg = tpHexA(tableColor, 0.025);
-        ctx.fillStyle = bg;
-        ctx.fillRect(op.x, op.y, totalW, op.height);
-        ctx.lineWidth = 1;
-        let cx = op.x;
-        op.colW.forEach((w, ci) => {
-          if (tStyle === 'grid') {
-            ctx.strokeStyle = soft;
-            ctx.beginPath(); ctx.moveTo(cx + .5, op.y); ctx.lineTo(cx + .5, op.y + op.height); ctx.stroke();
-          }
-          (op.cells[ci] || []).forEach((segs, li) => {
-            const lineW = measureSegs(segs, op.size, op.header);
-            const avail = w - padX * 2;
-            let tx = cx + padX;
-            if (op.aligns[ci] === 'center') tx = cx + padX + Math.max(0, (avail - lineW) / 2);
-            else if (op.aligns[ci] === 'right') tx = cx + padX + Math.max(0, avail - lineW);
-            const ty = op.y + padY + li * op.size * 1.35;
-            drawRichLine(ctx, segs, tx, ty, op.size, op.header ? headingColor : tcolor);
-          });
-          cx += w;
-        });
-        ctx.beginPath();
-        const topY = op.y + .5;
-        const botY = op.y + op.height - .5;
-        if (op.header || tStyle === 'outline' || tStyle === 'grid') {
-          ctx.moveTo(op.x, topY); ctx.lineTo(op.x + totalW, topY);
-        }
-        if (tStyle === 'outline') {
-          ctx.moveTo(op.x + .5, op.y); ctx.lineTo(op.x + .5, op.y + op.height);
-          ctx.moveTo(op.x + totalW - .5, op.y); ctx.lineTo(op.x + totalW - .5, op.y + op.height);
-        }
-        if (tStyle === 'ledger' && op.header) {
-          ctx.strokeStyle = tpHexA(accent, 0.6);
-          ctx.lineWidth = Math.max(1, op.size * 0.08);
-        } else {
-          ctx.strokeStyle = tStyle === 'grid' || tStyle === 'outline' ? border : soft;
-          ctx.lineWidth = 1;
-        }
-        ctx.moveTo(op.x, botY); ctx.lineTo(op.x + totalW, botY);
-        ctx.stroke();
-        ctx.restore();
-        return;
-      }
-
-      if (op.type === 'code') {
-        const cH = op.size * 1.55;
-        ctx.fillStyle = 'rgba(127,127,127,.14)';
-        ctx.fillRect(margin - 5, op.y - 2, maxW + 10, cH);
-        ctx.textBaseline = 'top';
-        ctx.fillStyle = tcolor;
-        ctx.font = op.size + 'px ' + TP_MONO;
-        let cx = margin + 4;
-        op.segs.forEach((s) => { ctx.fillText(s.t, cx, op.y + 2); cx += ctx.measureText(s.t).width; });
-        return;
-      }
-
-      ctx.textBaseline = 'top';
-      const lineH = op.size * lh;
-      const x0 = margin + (op.indent || 0) + (op.quote ? 14 : 0);
-      const prefixW = op.prefixW || 0;
-      const lineW = measureSegs(op.segs, op.size, op.bold);
-      const avail = maxW - (op.indent || 0) - (op.quote ? 14 : 0) - prefixW;
-
-      if (op.quote) {
-        ctx.save();
-        ctx.globalAlpha = 0.25;
-        ctx.fillStyle = op.color || tcolor;
-        ctx.fillRect(x0 - 10, op.y + 2, 3, Math.max(4, lineH - 4));
-        ctx.restore();
-      }
-
-      let textX = x0 + prefixW;
-      if (op.align === 'center') textX = x0 + prefixW + Math.max(0, (avail - lineW) / 2);
-      else if (op.align === 'right') textX = x0 + prefixW + Math.max(0, avail - lineW);
-
-      if (op.heading === 'underline') {
-        ctx.save();
-        ctx.globalAlpha = 0.5;
-        ctx.fillStyle = op.color || headingColor;
-        ctx.fillRect(textX, op.y + op.size * 1.08, lineW, Math.max(1, op.size * 0.06));
-        ctx.restore();
-      } else if (op.heading === 'bar') {
-        ctx.fillStyle = op.color || headingColor;
-        ctx.fillRect(x0 - 9, op.y + op.size * 0.08, Math.max(2, op.size * 0.12), op.size * 0.92);
-      } else if (op.heading === 'boxed') {
-        const pad = op.size * 0.18;
-        tpRoundRect(ctx, textX - pad, op.y - pad * 0.5, lineW + pad * 2, op.size * 1.1 + pad, 4);
-        ctx.fillStyle = 'rgba(127,127,127,.1)';
-        ctx.fill();
-        ctx.save();
-        ctx.globalAlpha = 0.35;
-        ctx.strokeStyle = op.color || headingColor;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.restore();
-      } else if (op.heading === 'highlight') {
-        ctx.fillStyle = tpHexA(accent, darkPaper ? 0.28 : 0.18);
-        ctx.fillRect(textX - op.size * 0.14, op.y + op.size * 0.04, lineW + op.size * 0.28, op.size * 1.08);
-      } else if (op.heading === 'rule') {
-        ctx.fillStyle = tpHexA(accent, darkPaper ? 0.5 : 0.38);
-        ctx.fillRect(margin, op.y + op.size * 1.24, maxW, Math.max(1, op.size * 0.055));
-      }
-
-      if (op.task) {
-        const box = Math.max(9, op.size * 0.72);
-        const boxY = op.y + (lineH - box) / 2;
-        ctx.save();
-        tpRoundRect(ctx, x0, boxY, box, box, Math.max(2, box * 0.18));
-        if (op.task === 'checked') {
           ctx.fillStyle = accent;
           ctx.fill();
-          ctx.strokeStyle = darkPaper ? '#111317' : '#ffffff';
-          ctx.lineWidth = Math.max(1.4, box * 0.16);
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = accent;
+          ctx.fillRect(margin, op.y + 1.5, 3.5, op.height - 3);
+          ctx.globalAlpha = 0.92;
+          ctx.textBaseline = 'top';
+          ctx.font = 'bold ' + op.size + 'px ' + font;
+          ctx.fillText(String(op.title || '').toUpperCase(), margin + 14, op.y + 9);
+          ctx.restore();
+          return;
+        }
+
+        if (op.type === 'hr') {
+          const st = op.style || 'solid';
+          ctx.save();
+          ctx.strokeStyle = tcolor;
+          ctx.globalAlpha = 0.32;
+          ctx.lineWidth = st === 'thick' ? 3 : 1;
+          if (st === 'dashed') ctx.setLineDash([9, 5]);
+          else if (st === 'dotted') ctx.setLineDash([2, 5]);
           ctx.beginPath();
-          ctx.moveTo(x0 + box * 0.22, boxY + box * 0.52);
-          ctx.lineTo(x0 + box * 0.43, boxY + box * 0.73);
-          ctx.lineTo(x0 + box * 0.79, boxY + box * 0.27);
+          const ly = Math.round(op.y + fontSize * 0.4);
+          if (st === 'double') {
+            ctx.moveTo(margin, ly + .5); ctx.lineTo(W - margin, ly + .5);
+            ctx.moveTo(margin, ly + 4.5); ctx.lineTo(W - margin, ly + 4.5);
+          } else {
+            ctx.moveTo(margin, ly + .5);
+            ctx.lineTo(W - margin, ly + .5);
+          }
           ctx.stroke();
-        } else {
-          ctx.strokeStyle = tpHexA(tcolor, 0.55);
+          ctx.restore();
+          return;
+        }
+
+        if (op.type === 'toc') {
+          ctx.save();
+          ctx.textBaseline = 'top';
+          ctx.font = op.size + 'px ' + font;
+          ctx.fillStyle = tcolor;
+          const x0 = margin + op.indent;
+          const right = W - margin;
+          const pageStr = String(op.page);
+          const numW = ctx.measureText(pageStr).width;
+          const avail = Math.max(20, right - numW - 12 - x0);
+          let label = String(op.text || '');
+          if (ctx.measureText(label).width > avail) {
+            while (label.length > 3 && ctx.measureText(label + '…').width > avail) label = label.slice(0, -1);
+            label += '…';
+          }
+          const labelW = ctx.measureText(label).width;
+          ctx.fillText(label, x0, op.y);
+          ctx.textAlign = 'right';
+          ctx.fillText(pageStr, right, op.y);
+          const dotStart = x0 + labelW + 6;
+          const dotEnd = right - numW - 6;
+          if (dotEnd > dotStart) {
+            ctx.textAlign = 'left';
+            ctx.globalAlpha = 0.32;
+            const dotW = ctx.measureText('.').width || 3;
+            const count = Math.floor((dotEnd - dotStart) / (dotW + 5));
+            if (count > 0) ctx.fillText('.'.repeat(count), dotStart, op.y);
+          }
+          ctx.restore();
+          return;
+        }
+
+        if (op.type === 'image') {
+          let ix = margin;
+          if (op.align === 'center') ix = margin + (maxW - op.w) / 2;
+          else if (op.align === 'right') ix = margin + (maxW - op.w);
+          ctx.save();
+          ctx.drawImage(op.img, ix, op.y, op.w, op.h);
+          ctx.globalAlpha = 0.18;
+          ctx.strokeStyle = tcolor;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(ix + .5, op.y + .5, op.w - 1, op.h - 1);
+          if (op.caption) {
+            ctx.globalAlpha = 0.72;
+            ctx.fillStyle = tcolor;
+            ctx.font = 'italic ' + op.capSize + 'px ' + font;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'top';
+            ctx.fillText(op.caption, margin + maxW / 2, op.y + op.h + op.capSize * 0.4, maxW);
+          }
+          ctx.restore();
+          return;
+        }
+
+        if (op.type === 'table-row') {
+          const totalW = op.colW.reduce((a, b) => a + b, 0);
+          ctx.save();
+          ctx.textBaseline = 'top';
+          const tStyle = op.style || 'grid';
+          ctx.fillStyle = op.header ? 'rgba(127,127,127,.16)'
+            : tStyle === 'zebra' && op.zebra ? 'rgba(127,127,127,.07)'
+            : tStyle === 'grid' ? 'rgba(127,127,127,.04)' : 'rgba(127,127,127,0)';
+          ctx.fillRect(op.x, op.y, totalW, op.height);
+          ctx.lineWidth = 1;
+          let cx = op.x;
+          op.colW.forEach((w, ci) => {
+            if (tStyle === 'grid') {
+              ctx.strokeStyle = 'rgba(127,127,127,.32)';
+              ctx.beginPath(); ctx.moveTo(cx + .5, op.y); ctx.lineTo(cx + .5, op.y + op.height); ctx.stroke();
+            }
+            (op.cells[ci] || []).forEach((segs, li) => {
+              const lineW = measureSegs(segs, op.size, op.header);
+              const avail = w - 12;
+              let tx = cx + 6;
+              if (op.aligns[ci] === 'center') tx = cx + 6 + Math.max(0, (avail - lineW) / 2);
+              else if (op.aligns[ci] === 'right') tx = cx + 6 + Math.max(0, avail - lineW);
+              let lx = tx;
+              const ty = op.y + 4 + li * op.size * 1.35;
+              segs.forEach((seg) => {
+                ctx.font = segFont(seg, op.size, op.header);
+                const sw = ctx.measureText(seg.t).width;
+                if (seg.hl) { ctx.fillStyle = highlightColor; ctx.fillRect(lx - 1, ty + op.size * 0.02, sw + 2, op.size * 1.12); }
+                ctx.fillStyle = seg.color || (op.header ? headingColor : tcolor);
+                ctx.fillText(seg.t, lx, ty);
+                lx += sw;
+              });
+            });
+            cx += w;
+          });
+          ctx.strokeStyle = tStyle === 'plain' ? 'rgba(127,127,127,.26)' : 'rgba(127,127,127,.36)';
+          ctx.beginPath();
+          if (op.header || tStyle === 'grid') { ctx.moveTo(op.x, op.y + .5); ctx.lineTo(op.x + totalW, op.y + .5); }
+          ctx.moveTo(op.x, op.y + op.height - .5); ctx.lineTo(op.x + totalW, op.y + op.height - .5);
+          ctx.stroke();
+          ctx.restore();
+          return;
+        }
+
+        if (op.type === 'code') {
+          const cH = op.size * 1.55;
+          ctx.fillStyle = 'rgba(127,127,127,.14)';
+          ctx.fillRect(margin - 5, op.y - 2, maxW + 10, cH);
+          ctx.textBaseline = 'top';
+          ctx.fillStyle = tcolor;
+          ctx.font = op.size + 'px ' + TP_MONO;
+          let cx = margin + 4;
+          op.segs.forEach((seg) => { ctx.fillText(seg.t, cx, op.y + 2); cx += ctx.measureText(seg.t).width; });
+          return;
+        }
+
+        ctx.textBaseline = 'top';
+        const lineH = op.size * lh;
+        const x0 = margin + (op.indent || 0) + (op.quote ? 14 : 0);
+        const prefixW = op.prefixW || 0;
+        const lineW = measureSegs(op.segs, op.size, op.bold);
+        const avail = maxW - (op.indent || 0) - (op.quote ? 14 : 0) - prefixW;
+
+        if (op.quote) {
+          ctx.save();
+          ctx.globalAlpha = 0.25;
+          ctx.fillStyle = op.color || tcolor;
+          ctx.fillRect(x0 - 10, op.y + 2, 3, Math.max(4, lineH - 4));
+          ctx.restore();
+        }
+
+        let textX = x0 + prefixW;
+        if (op.align === 'center') textX = x0 + prefixW + Math.max(0, (avail - lineW) / 2);
+        else if (op.align === 'right') textX = x0 + prefixW + Math.max(0, avail - lineW);
+
+        if (op.heading === 'underline') {
+          ctx.save();
+          ctx.globalAlpha = 0.5;
+          ctx.fillStyle = op.color || headingColor;
+          ctx.fillRect(textX, op.y + op.size * 1.08, lineW, Math.max(1, op.size * 0.06));
+          ctx.restore();
+        } else if (op.heading === 'bar') {
+          ctx.fillStyle = op.color || headingColor;
+          ctx.fillRect(x0 - 9, op.y + op.size * 0.08, Math.max(2, op.size * 0.12), op.size * 0.92);
+        } else if (op.heading === 'boxed') {
+          const pad = op.size * 0.18;
+          tpRoundRect(ctx, textX - pad, op.y - pad * 0.5, lineW + pad * 2, op.size * 1.1 + pad, 4);
+          ctx.fillStyle = 'rgba(127,127,127,.1)';
+          ctx.fill();
+          ctx.save();
+          ctx.globalAlpha = 0.35;
+          ctx.strokeStyle = op.color || headingColor;
           ctx.lineWidth = 1;
           ctx.stroke();
+          ctx.restore();
         }
-        ctx.restore();
-      }
 
-      if (op.prefix) {
-        ctx.font = (op.bold ? 'bold ' : '') + op.size + 'px ' + font;
-        ctx.fillStyle = op.color || tcolor;
-        ctx.fillText(op.prefix, x0, op.y);
-      }
-
-      const spaces = op.segs.filter((s) => /^\s+$/.test(s.t)).length;
-      let extra = 0;
-      if (op.align === 'justify' && !op.lastLine && spaces > 0) extra = Math.max(0, (avail - lineW) / spaces);
-
-      let bx = textX;
-      op.segs.forEach((s) => {
-        tmp.font = segFont(s, op.size, op.bold);
-        const w = tmp.measureText(s.t).width;
-        const sz = segSize(s, op.size);
-        const ty = s.super ? op.y - sz * 0.45 : op.y;
-        if (s.hl) { ctx.fillStyle = highlightColor; ctx.fillRect(bx - 1, ty + sz * 0.02, w + 2, sz * 1.12); }
-        if (s.code) { ctx.fillStyle = 'rgba(127,127,127,.18)'; ctx.fillRect(bx - 2, ty + sz * 0.02, w + 4, sz * 1.12); }
-        bx += w + (/^\s+$/.test(s.t) ? extra : 0);
-      });
-
-      let x = textX;
-      const placed = [];
-      op.segs.forEach((s) => {
-        tmp.font = segFont(s, op.size, op.bold);
-        const w = tmp.measureText(s.t).width;
-        if (/^\s+$/.test(s.t)) { x += w + extra; return; }
-        ctx.font = segFont(s, op.size, op.bold);
-        ctx.fillStyle = s.color || op.color || tcolor;
-        const ty2 = s.super ? op.y - segSize(s, op.size) * 0.45 : op.y;
-        ctx.fillText(s.t, x, ty2);
-        placed.push({ x, w, s, sz: segSize(s, op.size) });
-        x += w;
-      });
-
-      placed.forEach(({ x: dx, w, s, sz }) => {
-        const ty = s.super ? op.y - sz * 0.45 : op.y;
-        if (s.strike) {
-          ctx.fillStyle = s.color || op.color || tcolor;
-          ctx.fillRect(dx, ty + sz * 0.56, w, Math.max(1, sz * 0.07));
+        if (op.prefix) {
+          ctx.font = (op.bold ? 'bold ' : '') + op.size + 'px ' + font;
+          ctx.fillStyle = op.color || tcolor;
+          ctx.fillText(op.prefix, x0, op.y);
         }
-        if (s.underline) {
-          ctx.fillStyle = s.ulColor || linkColor;
-          ctx.fillRect(dx, ty + sz * 1.0, w, Math.max(1, sz * 0.06));
-        }
+
+        const spaces = op.segs.filter((seg) => /^\s+$/.test(seg.t)).length;
+        let extra = 0;
+        if (op.align === 'justify' && !op.lastLine && spaces > 0) extra = Math.max(0, (avail - lineW) / spaces);
+
+        let bx = textX;
+        op.segs.forEach((seg) => {
+          tmp.font = segFont(seg, op.size, op.bold);
+          const w = tmp.measureText(seg.t).width;
+          const sz = segSize(seg, op.size);
+          if (seg.hl) { ctx.fillStyle = highlightColor; ctx.fillRect(bx - 1, op.y + sz * 0.02, w + 2, sz * 1.12); }
+          if (seg.code) { ctx.fillStyle = 'rgba(127,127,127,.18)'; ctx.fillRect(bx - 2, op.y + sz * 0.02, w + 4, sz * 1.12); }
+          bx += w + (/^\s+$/.test(seg.t) ? extra : 0);
+        });
+
+        let x = textX;
+        const placed = [];
+        op.segs.forEach((seg) => {
+          tmp.font = segFont(seg, op.size, op.bold);
+          const w = tmp.measureText(seg.t).width;
+          if (/^\s+$/.test(seg.t)) { x += w + extra; return; }
+          ctx.font = segFont(seg, op.size, op.bold);
+          ctx.fillStyle = seg.color || op.color || tcolor;
+          ctx.fillText(seg.t, x, op.y);
+          placed.push({ x, w, s: seg, sz: segSize(seg, op.size) });
+          x += w;
+        });
+
+        placed.forEach(({ x: dx, w, s: seg, sz }) => {
+          if (seg.strike) {
+            ctx.fillStyle = seg.color || op.color || tcolor;
+            ctx.fillRect(dx, op.y + sz * 0.56, w, Math.max(1, sz * 0.07));
+          }
+          if (seg.underline) {
+            ctx.fillStyle = linkColor;
+            ctx.fillRect(dx, op.y + sz * 1.0, w, Math.max(1, sz * 0.06));
+          }
+        });
       });
-    });
+    }
 
     canvases.push(canvas);
     const url = canvas.toDataURL('image/png');
@@ -20035,11 +20026,11 @@ async function utilTextPaper() {
     img.style.cssText = 'max-width:100%;box-shadow:' + shadowCss + ';';
     wrap.appendChild(img);
     const label = document.createElement('div');
-    label.textContent = 'Page ' + (pi + 1) + ' of ' + pages.length;
+    label.textContent = page.cover ? 'Cover' : 'Page ' + (pi + 1 - coverCount) + ' of ' + numberedTotal;
     label.style.cssText = 'text-align:center;font-size:11px;color:#666;margin-top:4px;';
     wrap.appendChild(label);
     const a = document.createElement('a');
-    a.href = url; a.download = fileName + '-' + (pi + 1) + '.png'; a.className = 'btn btn-secondary btn-sm'; a.textContent = 'Download page ' + (pi + 1);
+    a.href = url; a.download = s.filename + '-' + (pi + 1) + '.png'; a.className = 'btn btn-secondary btn-sm'; a.textContent = page.cover ? 'Download cover' : 'Download page ' + (pi + 1 - coverCount);
     a.style.cssText = 'margin:8px auto 0;display:inline-flex;';
     wrap.appendChild(a);
     out.appendChild(wrap);
@@ -20057,8 +20048,9 @@ async function utilTextPaper() {
     pdfBtn.disabled = true;
     pdfBtn.textContent = 'Building PDF…';
     try {
-      await tpExportPdf(canvases, W, H, fileName);
-      toast('PDF ready', pdfName + ' · ' + pages.length + ' page' + (pages.length === 1 ? '' : 's') + '.', 'success');
+      const meta = { ...s.meta, title: s.meta.title || docTitle };
+      await tpExportPdf(canvases, meta, s.filename + '.pdf');
+      toast('PDF ready', s.filename + '.pdf · ' + pages.length + ' page' + (pages.length === 1 ? '' : 's') + '.', 'success');
     } catch (e) {
       toast('PDF failed', e?.message || 'Could not build the PDF.', 'error');
     } finally {
@@ -20067,26 +20059,61 @@ async function utilTextPaper() {
     }
   });
   exportBar.appendChild(pdfBtn);
-  const note = document.createElement('p');
-  note.className = 'field-help';
-  note.style.margin = '0';
-  note.textContent = pages.length + ' page' + (pages.length === 1 ? '' : 's')
-    + ' at ' + Math.round(W * exportScale) + '×' + Math.round(H * exportScale) + ' px'
-    + (pages.length > 1 ? ' — the PDF keeps them together, or grab any page as PNG.' : '.');
-  exportBar.appendChild(note);
+
+  if (pages.length > 1 && window.fflate && window.fflate.zipSync) {
+    const zipBtn = document.createElement('button');
+    zipBtn.type = 'button';
+    zipBtn.className = 'btn btn-secondary btn-sm';
+    zipBtn.textContent = 'Download all pages (.zip)';
+    zipBtn.addEventListener('click', async () => {
+      zipBtn.disabled = true;
+      const idle = zipBtn.textContent;
+      zipBtn.textContent = 'Zipping…';
+      try {
+        await tpExportZip(canvases, s.filename + '.zip');
+        toast('ZIP ready', s.filename + '.zip · ' + pages.length + ' PNG pages.', 'success');
+      } catch (e) {
+        toast('ZIP failed', e?.message || 'Could not build the ZIP.', 'error');
+      } finally {
+        zipBtn.disabled = false;
+        zipBtn.textContent = idle;
+      }
+    });
+    exportBar.appendChild(zipBtn);
+  }
+
+  if (pages.length > 1) {
+    const note = document.createElement('p');
+    note.className = 'field-help';
+    note.style.margin = '0';
+    note.textContent = pages.length + ' pages — the PDF keeps them in one file, or grab any page as PNG.';
+    exportBar.appendChild(note);
+  }
   out.insertBefore(exportBar, out.firstChild);
   const cleanNote = cleaned.changes ? ' · cleaned ' + cleaned.changes + ' AI formatting trace' + (cleaned.changes === 1 ? '' : 's') : '';
   toast('Paper ready', pages.length + ' page(s)' + cleanNote + '.', 'success');
 }
 
-async function tpExportPdf(canvases, pageW, pageH, fileName = 'text-to-paper') {
+function tpCanvasPngBytes(canvas) {
+  const dataUrl = canvas.toDataURL('image/png');
+  const bin = atob(dataUrl.slice(dataUrl.indexOf(',') + 1));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function tpExportPdf(canvases, meta, filename) {
   if (!canvases.length) throw new Error('Render the paper first.');
   const { PDFDocument } = await getPdfLib();
   const doc = await PDFDocument.create();
-  doc.setTitle(fileName);
+  const m = meta || {};
+  doc.setTitle(m.title || 'Text to paper');
+  if (m.author) doc.setAuthor(m.author);
+  if (m.subject) doc.setSubject(m.subject);
+  const keywords = String(m.keywords || '').split(',').map((k) => k.trim()).filter(Boolean);
+  if (keywords.length) doc.setKeywords(keywords);
   doc.setCreator('NuVerter');
-  const w = (Number(pageW) || canvases[0].width) * 0.75;
-  const h = (Number(pageH) || canvases[0].height) * 0.75;
+  doc.setProducer('NuVerter (pdf-lib)');
   for (const canvas of canvases) {
     const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
     const bin = atob(dataUrl.slice(dataUrl.indexOf(',') + 1));
@@ -20097,16 +20124,41 @@ async function tpExportPdf(canvases, pageW, pageH, fileName = 'text-to-paper') {
   }
   const pdf = await doc.save();
   const blob = new Blob([pdf], { type: 'application/pdf' });
+  const name = filename || 'text-to-paper.pdf';
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = fileName + '.pdf';
+  a.download = name;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
   try {
-    await registerOutput({ tool: 'textpaper', sourceName: fileName, blob, name: fileName + '.pdf', mime: 'application/pdf' });
+    await registerOutput({ tool: 'textpaper', sourceName: 'text', blob, name, mime: 'application/pdf' });
+  } catch {}
+}
+
+async function tpExportZip(canvases, filename) {
+  const fflate = window.fflate;
+  if (!fflate || !fflate.zipSync) throw new Error('The ZIP engine is unavailable.');
+  const base = tpSafeName(String(filename || 'text-to-paper.zip').replace(/\.zip$/i, ''), 'text-to-paper');
+  const entries = {};
+  canvases.forEach((canvas, i) => {
+    entries[base + '-' + String(i + 1).padStart(2, '0') + '.png'] = tpCanvasPngBytes(canvas);
+  });
+  const zipped = fflate.zipSync(entries, { level: 6 });
+  const blob = new Blob([zipped], { type: 'application/zip' });
+  const name = base + '.zip';
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  try {
+    await registerOutput({ tool: 'textpaper', sourceName: 'text', blob, name, mime: 'application/zip' });
   } catch {}
 }
 
@@ -20170,93 +20222,190 @@ function tpSampleText() {
 }
 
 function utilTextPaperBody() {
-  const cfg = tpLoadConfig();
-  const v = (key, def) => { const x = cfg[key]; return x === undefined || x === null || x === '' ? def : x; };
-  const sv = (key, def) => { const x = String(v(key, def)); return /^#[0-9a-f]{6}$/i.test(x) ? x : def; };
-  const field = (label, control, wide = false) => `<div class="field${wide ? ' tp-field-wide' : ''}"><div class="field-head"><span class="field-label">${esc(label)}</span></div>${control}</div>`;
-  const select = (key, label, opts, def, wide = false) => field(label, `<select class="select" data-util="${key}">${opts.map(([val, text]) => `<option value="${esc(val)}"${String(v(key, def)) === String(val) ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>`, wide);
-  const number = (key, label, def, attrs = '', wide = false) => field(label, `<input class="input" type="number" value="${esc(v(key, def))}" data-util="${key}" ${attrs} />`, wide);
-  const text = (key, label, def, attrs = '', wide = false) => field(label, `<input class="input" type="text" value="${esc(v(key, def))}" data-util="${key}" ${attrs} />`, wide);
-  const color = (key, label, def, wide = false) => field(label, `<input type="color" value="${sv(key, def)}" data-util="${key}" />`, wide);
-
-  const presets = Object.keys(TP_PRESETS).map((k) => `<button type="button" class="tp-preset" data-action="tp-preset" data-preset="${k}">${esc(TP_PRESETS[k].label)}</button>`).join('');
-
-  const presetRow = `<div class="tp-presets">${presets}<button type="button" class="tp-preset is-ghost" data-action="tp-sample">Load sample</button><button type="button" class="tp-preset is-ghost" data-action="tp-reset">Reset settings</button></div>`;
-  const blockRow = `<div class="tp-blocks"><span class="tp-blocks-label">Insert</span>
-    <button type="button" class="tp-preset" data-action="tp-insert-block" data-block="stats">Stat cards</button>
-    <button type="button" class="tp-preset" data-action="tp-insert-block" data-block="progress">Progress bars</button>
-    <button type="button" class="tp-preset" data-action="tp-insert-block" data-block="chart">Chart</button>
-    <button type="button" class="tp-preset" data-action="tp-insert-block" data-block="timeline">Timeline</button>
-    <button type="button" class="tp-preset" data-action="tp-insert-block" data-block="quote">Pull quote</button>
-  </div>`;
-  const editor = `<div class="tp-editor">
-    <textarea data-util="tp-text" class="input aichat-textarea" rows="1" placeholder="Markdown or plain text: # heading, **bold**, - list, 1. item, > quote, > [!note] callout, | table |, \`\`\` code, ::: stats :::" style="width:100%"></textarea>
-    <div class="tp-editor-bar">
-      <div class="tp-editor-tools">
-        <button type="button" class="btn btn-secondary btn-sm" data-action="tp-paste">${icon('clipboard')} Paste</button>
-        <label class="btn btn-secondary btn-sm" for="tp-import-file">${icon('file')} Import</label>
-        <input id="tp-import-file" type="file" accept=".md,.markdown,.txt,text/plain" hidden />
-        <button type="button" class="btn btn-secondary btn-sm" data-action="tp-clean-now">${icon('sparkles')} Clean AI text</button>
-        <button type="button" class="btn btn-danger btn-sm" data-action="tp-clear">${icon('trash')} Clear</button>
-      </div>
-      <span class="tp-char-count" id="tp-char-count">0 chars</span>
-    </div>
-  </div>`;
-
+  const presets = tpPresetButtonsHtml();
   return `
     <div class="stage-card">
-      <div class="stage-head"><div class="stage-head-copy"><strong>Text to paper</strong><span>Render markdown on a paper page: headings, lists, quotes, callouts, code, tables and visual blocks (stat cards, progress, charts, timelines, pull quotes).</span></div></div>
+      <div class="stage-head"><div class="stage-head-copy"><strong>Text to paper</strong><span>Turn markdown into paper pages — cover, contents, images, page breaks, textures, PDF metadata and PNG/ZIP export</span></div></div>
       <div class="stage-body">
-        ${editor}
-        ${presetRow}
-        <div class="tp-user-preset-bar">
-          <button type="button" class="tp-preset is-ghost" data-action="tp-save-preset">Save current as preset…</button>
-          ${tpUserPresetsHtml()}
-        </div>
-        ${blockRow}
+        <textarea data-util="tp-text" class="input aichat-textarea" rows="1" placeholder="Markdown or plain text: # heading, **bold**, - list, 1. item, > quote, > [!note] callout, | table |, \`\`\` code" style="width:100%"></textarea>
+        <div class="tp-presets">${presets}<button type="button" class="tp-preset is-ghost" data-action="tp-preset-save">+ Save preset</button><button type="button" class="tp-preset is-ghost" data-action="tp-sample">Load sample</button></div>
 
         <div class="tp-section">
           <div class="tp-section-head"><div><strong>Page</strong><p class="field-help" style="margin:2px 0 0">Size, finish and running header/footer.</p></div></div>
           <div class="tp-fields">
-            ${select('tp-size', 'Paper size', [['a4','A4 (210×297mm)'],['letter','Letter (8.5×11in)'],['a5','A5'],['custom','Custom px']], 'a4')}
-            ${select('tp-orient', 'Orientation', [['portrait','Portrait'],['landscape','Landscape']], 'portrait')}
-            ${number('tp-cw', 'Custom width (px)', '794', 'min="200" max="2000"')}
-            ${number('tp-ch', 'Custom height (px)', '1123', 'min="200" max="3000"')}
-            ${number('tp-margin', 'Margin (px)', '64', 'min="0" max="200"')}
-            ${select('tp-texture', 'Paper texture', [['none','None'],['ruled','Ruled lines'],['dots','Dot grid'],['graph','Graph paper'],['grain','Paper grain']], 'none')}
-            ${number('tp-texstr', 'Texture strength %', '100', 'min="0" max="200" step="5"')}
-            ${select('tp-frame', 'Page frame', [['none','None'],['thin','Thin border'],['double','Double border'],['corners','Corner marks']], 'none')}
-            ${select('tp-pagenums', 'Page numbers', [['none','None'],['bottom-center','Bottom center'],['bottom-left','Bottom left'],['bottom-right','Bottom right'],['top-right','Top right'],['x-of-y','Bottom center (1 / 3)']], 'none')}
-            ${select('tp-shadow', 'Shadow', [['soft','Soft'],['hard','Hard'],['none','None']], 'soft')}
-            ${color('tp-pcolor', 'Paper color', '#ffffff')}
-            ${text('tp-header', 'Header ({page} {pages} {date})', '', 'placeholder="e.g. Draft · {date}"', true)}
-            ${text('tp-footer', 'Footer', '', 'placeholder="e.g. Confidential · {page} of {pages}"', true)}
-            ${select('tp-scale', 'Export quality', [['1','1×'],['2','2×'],['3','3×']], '1')}
-            ${text('tp-filename', 'File name', 'text-to-paper', 'placeholder="text-to-paper"')}
-            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">Auto-render</span></div><label class="wf-check"><input type="checkbox" data-util="tp-autorender" ${v('tp-autorender','off') === 'on' ? 'checked' : ''} /><span>Re-render while typing (debounced)</span></label></div>
+            <div class="field"><div class="field-head"><span class="field-label">Paper size</span></div>
+              <select data-util="tp-size" class="select">
+                <option value="a3">A3 (297×420mm)</option>
+                <option value="a4" selected>A4 (210×297mm)</option>
+                <option value="a5">A5</option>
+                <option value="a6">A6</option>
+                <option value="letter">Letter (8.5×11in)</option>
+                <option value="legal">Legal (8.5×14in)</option>
+                <option value="tabloid">Tabloid (11×17in)</option>
+                <option value="custom">Custom px</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Orientation</span></div>
+              <select data-util="tp-orient" class="select">
+                <option value="auto" selected>Auto (size default)</option>
+                <option value="portrait">Portrait</option>
+                <option value="landscape">Landscape</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Custom width (px)</span></div><input type="number" min="200" max="2000" value="794" data-util="tp-cw" class="input" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Custom height (px)</span></div><input type="number" min="200" max="3000" value="1123" data-util="tp-ch" class="input" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Margin (px)</span></div><input type="number" min="0" max="200" value="64" data-util="tp-margin" class="input" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Paper texture</span></div>
+              <select data-util="tp-texture" class="select">
+                <option value="none" selected>None</option>
+                <option value="ruled">Ruled lines</option>
+                <option value="legalpad">Legal pad</option>
+                <option value="dots">Dot grid</option>
+                <option value="graph">Graph paper</option>
+                <option value="parchment">Parchment</option>
+                <option value="grain">Paper grain</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Page frame</span></div>
+              <select data-util="tp-frame" class="select">
+                <option value="none" selected>None</option>
+                <option value="thin">Thin border</option>
+                <option value="double">Double border</option>
+                <option value="corners">Corner marks</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Page numbers</span></div>
+              <select data-util="tp-pagenums" class="select">
+                <option value="none" selected>None</option>
+                <option value="bottom-center">Bottom center</option>
+                <option value="bottom-left">Bottom left</option>
+                <option value="bottom-right">Bottom right</option>
+                <option value="top-right">Top right</option>
+                <option value="x-of-y">Bottom center (1 / 3)</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Shadow</span></div>
+              <select data-util="tp-shadow" class="select">
+                <option value="soft" selected>Soft</option>
+                <option value="hard">Hard</option>
+                <option value="none">None</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Paper color</span></div><input type="color" value="#ffffff" data-util="tp-pcolor" /></div>
+            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">Header ({page} {pages} {date})</span></div><input type="text" value="" data-util="tp-header" class="input" placeholder="e.g. Draft · {date}" /></div>
+            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">Footer</span></div><input type="text" value="" data-util="tp-footer" class="input" placeholder="e.g. Confidential · {page} of {pages}" /></div>
           </div>
         </div>
 
         <div class="tp-section">
           <div class="tp-section-head"><div><strong>Type &amp; colour</strong><p class="field-help" style="margin:2px 0 0">Font stack, rhythm and colours.</p></div></div>
           <div class="tp-fields">
-            ${text('tp-font', 'Font family', 'Georgia, serif', 'placeholder="Any CSS font stack"', true)}
-            ${number('tp-fontsize', 'Font size', '16', 'min="8" max="72"')}
-            ${number('tp-lh', 'Line height', '1.6', 'min="1" max="3" step="0.1"')}
-            ${number('tp-pg', 'Paragraph spacing (px)', '8', 'min="0" max="60"')}
-            ${number('tp-pindent', 'First-line indent (px)', '0', 'min="0" max="80" step="2"')}
-            ${select('tp-align', 'Alignment', [['left','Left'],['center','Center'],['right','Right'],['justify','Justify']], 'left')}
-            ${color('tp-tcolor', 'Text color', '#1f2937')}
-            ${color('tp-hcolor', 'Heading color', '#111827')}
-            ${color('tp-accent', 'Accent colour', '#2563eb')}
-            ${color('tp-linkcolor', 'Link colour', '#2563eb')}
-            ${color('tp-hlcolor', 'Highlight colour', '#fde68a')}
-            ${text('tp-watermark', 'Watermark', '', 'placeholder="Optional"')}
+            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">Font family</span></div><input type="text" value="Georgia, serif" data-util="tp-font" class="input" placeholder="Any CSS font stack" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Font size</span></div><input type="number" min="8" max="72" value="16" data-util="tp-fontsize" class="input" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Line height</span></div><input type="number" min="1" max="3" step="0.1" value="1.6" data-util="tp-lh" class="input" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Paragraph spacing (px)</span></div><input type="number" min="0" max="60" value="8" data-util="tp-pg" class="input" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Alignment</span></div>
+              <select data-util="tp-align" class="select">
+                <option value="left" selected>Left</option>
+                <option value="center">Center</option>
+                <option value="right">Right</option>
+                <option value="justify">Justify</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Text color</span></div><input type="color" value="#1f2937" data-util="tp-tcolor" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Heading color</span></div><input type="color" value="#111827" data-util="tp-hcolor" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Link color</span></div><input type="color" value="#2563eb" data-util="tp-linkcolor" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Highlight color (==text==)</span></div><input type="color" value="#fde68a" data-util="tp-hlcolor" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Watermark</span></div><input type="text" value="" data-util="tp-watermark" class="input" placeholder="Optional" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Watermark opacity (%)</span></div><input type="number" min="1" max="60" value="8" data-util="tp-wmopacity" class="input" /></div>
           </div>
         </div>
 
         <div class="tp-section">
-          <div class="tp-section-head"><div><strong>Markdown extras</strong><p class="field-help" style="margin:2px 0 0">Callouts, drop caps, dividers and table styling.</p></div></div>
+          <div class="tp-section-head"><div><strong>Cover page</strong><p class="field-help" style="margin:2px 0 0">An optional title page. It is not numbered and skips the running header/footer.</p></div></div>
+          <div class="tp-fields">
+            <div class="field"><div class="field-head"><span class="field-label">Cover page</span></div>
+              <select data-util="tp-cover" class="select">
+                <option value="off" selected>Off</option>
+                <option value="on">On</option>
+              </select>
+            </div>
+            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">Cover title (blank = document title)</span></div><input type="text" value="" data-util="tp-cover-title" class="input" placeholder="e.g. Annual Report 2026" /></div>
+            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">Subtitle</span></div><input type="text" value="" data-util="tp-cover-sub" class="input" placeholder="Optional" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Author</span></div><input type="text" value="" data-util="tp-cover-author" class="input" placeholder="Optional" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Date</span></div><input type="text" value="" data-util="tp-cover-date" class="input" placeholder="Optional" /></div>
+            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">Cover logo / image (URL or data URL)</span></div><input type="text" value="" data-util="tp-cover-logo" class="input" placeholder="https://… or choose a file" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Logo file</span></div>
+              <input type="file" accept="image/*" id="tp-cover-file" hidden />
+              <label class="btn btn-secondary btn-sm" for="tp-cover-file">Choose logo</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="tp-section">
+          <div class="tp-section-head"><div><strong>Document flow</strong><p class="field-help" style="margin:2px 0 0">Table of contents, page breaks, images and heading behaviour.</p></div></div>
+          <div class="tp-fields">
+            <div class="field"><div class="field-head"><span class="field-label">Table of contents</span></div>
+              <select data-util="tp-toc" class="select">
+                <option value="off" selected>Off</option>
+                <option value="on">On (from headings)</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">TOC heading depth</span></div>
+              <select data-util="tp-tocdepth" class="select">
+                <option value="1">H1 only</option>
+                <option value="2" selected>H1–H2</option>
+                <option value="3">H1–H3</option>
+                <option value="4">H1–H4</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Start each H1 on a new page</span></div>
+              <select data-util="tp-h1newpage" class="select">
+                <option value="off" selected>Off</option>
+                <option value="on">On</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Keep headings with next line</span></div>
+              <select data-util="tp-keepnext" class="select">
+                <option value="on" selected>On</option>
+                <option value="off">Off</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Image width (%)</span></div><input type="number" min="10" max="100" step="5" value="100" data-util="tp-imgwidth" class="input" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Image alignment</span></div>
+              <select data-util="tp-imgalign" class="select">
+                <option value="left">Left</option>
+                <option value="center" selected>Center</option>
+                <option value="right">Right</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Insert image</span></div>
+              <input type="file" accept="image/*" id="tp-image-file" hidden />
+              <button type="button" class="btn btn-secondary btn-sm" data-action="tp-insert-image">Insert image</button>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Live preview</span></div>
+              <select data-util="tp-live" class="select">
+                <option value="off" selected>Off</option>
+                <option value="on">On (re-render while typing)</option>
+              </select>
+            </div>
+          </div>
+          <p class="field-help" style="margin:6px 0 0">Page breaks: put <span class="mono">\\pagebreak</span>, <span class="mono">\\newpage</span> or <span class="mono">&lt;!-- pagebreak --&gt;</span> on its own line. Images: <span class="mono">![caption](url)</span> on its own line.</p>
+        </div>
+
+        <div class="tp-section">
+          <div class="tp-section-head"><div><strong>Export</strong><p class="field-help" style="margin:2px 0 0">Output filename, PDF metadata and a ZIP of every PNG page.</p></div></div>
+          <div class="tp-fields">
+            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">Output filename (no extension)</span></div><input type="text" value="text-to-paper" data-util="tp-filename" class="input" placeholder="text-to-paper" /></div>
+            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">PDF title</span></div><input type="text" value="" data-util="tp-meta-title" class="input" placeholder="Defaults to cover / first heading" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">PDF author</span></div><input type="text" value="" data-util="tp-meta-author" class="input" placeholder="Optional" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">PDF subject</span></div><input type="text" value="" data-util="tp-meta-subject" class="input" placeholder="Optional" /></div>
+            <div class="field tp-field-wide"><div class="field-head"><span class="field-label">PDF keywords (comma separated)</span></div><input type="text" value="" data-util="tp-meta-keywords" class="input" placeholder="report, draft, notes" /></div>
+          </div>
+        </div>
+
+        <div class="tp-section">
+          <div class="tp-section-head"><div><strong>Markdown extras</strong><p class="field-help" style="margin:2px 0 0">Callouts, drop caps, dividers and table styling.</p></div><button type="button" class="btn btn-secondary btn-sm" data-action="tp-insert-table">Insert table</button></div>
           <div class="tp-fields">
             ${select('tp-md', 'Markdown formatting', [['on','On (headings, **bold**, lists, quotes, code, | tables |)'],['off','Off (plain text)']], 'on', true)}
             ${select('tp-hstyle', 'Heading style', [['plain','Plain'],['underline','Underline'],['bar','Accent bar'],['boxed','Boxed'],['highlight','Highlight'],['rule','Full-width rule'],['caps','All caps']], 'plain')}
@@ -20270,31 +20419,58 @@ function utilTextPaperBody() {
             ${text('tp-bullet', 'Bullet character', '•', 'maxlength="4" placeholder="•"')}
             ${text('tp-numsuffix', 'Numbered suffix', '.', 'maxlength="6" placeholder="."')}
           </div>
-          <p class="field-help" style="margin:6px 0 0">Inline: **bold**, *italic*, ~~strike~~, ==highlight==, \`code\`, [text](url), &lt;b&gt;&lt;i&gt;&lt;u&gt;&lt;s&gt;&lt;mark&gt;. Blocks: # h1–h6, - list, 1. list, 1/. list, - [ ] task, &gt; quote, &gt; [!note] callout, --- divider, | pipe table |, \`\`\` code fence, ::: stats/progress/chart/timeline/quote :::. Visual blocks close with <span class="mono">:::</span>.</p>
+          <p class="field-help" style="margin:6px 0 0">Inline: **bold**, *italic*, ~~strike~~, ==highlight==, \`code\`, [text](url), ![caption](image-url). Blocks: # h1–h6, - list, 1. list, - [ ] task, &gt; quote, &gt; [!note] callout, --- divider, \`\`\` code fence, and tables: <span class="mono">| Name | Score |</span> then <span class="mono">| --- | --- |</span> then one row per line.</p>
         </div>
 
         <div class="tp-section">
-          <div class="tp-section-head"><div><strong>AI text cleanup</strong><p class="field-help" style="margin:2px 0 0">Choose exactly which assistant traces to remove. All selected passes also run during rendering.</p></div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button type="button" class="btn btn-ghost btn-sm" data-action="tp-clean-safe">Safe defaults</button>
-              <button type="button" class="btn btn-ghost btn-sm" data-action="tp-clean-aggressive">Aggressive defaults</button>
+          <div class="tp-section-head">
+            <div>
+              <strong>Text cleanup</strong>
+              <p class="field-help" style="margin:2px 0 0">Tidy pasted text before it is rendered. Tables and code can be protected so cleanup never breaks them.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="tp-clean-input">Clean input</button>
+          </div>
+          <div class="tp-fields">
+            <div class="field"><div class="field-head"><span class="field-label">Blank lines</span></div>
+              <select data-util="tp-clean-blank" class="select">
+                <option value="off">Keep as-is</option>
+                <option value="collapse">Collapse repeats (max 1)</option>
+                <option value="remove" selected>Remove empty lines</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Join wrapped lines</span></div>
+              <select data-util="tp-clean-join" class="select">
+                <option value="off" selected>Off</option>
+                <option value="on">On (unwrap paragraphs)</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Flatten blocks</span></div>
+              <select data-util="tp-clean-flat" class="select">
+                <option value="off" selected>Off</option>
+                <option value="on">On (join into one flow)</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Join with</span></div><input type="text" value=", " maxlength="12" data-util="tp-clean-sep" class="input" /></div>
+            <div class="field"><div class="field-head"><span class="field-label">Protect from cleanup</span></div>
+              <select data-util="tp-clean-protect" class="select">
+                <option value="both" selected>Tables + code fences</option>
+                <option value="tables">Tables only</option>
+                <option value="none">Nothing (aggressive)</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Collapse extra spaces</span></div>
+              <select data-util="tp-clean-spaces" class="select">
+                <option value="off" selected>Off</option>
+                <option value="on">On (single spaces)</option>
+              </select>
+            </div>
+            <div class="field"><div class="field-head"><span class="field-label">Fix bullet markers</span></div>
+              <select data-util="tp-clean-bullets" class="select">
+                <option value="off" selected>Off</option>
+                <option value="on">On (* + → -)</option>
+              </select>
             </div>
           </div>
-          <div class="tp-clean-grid">
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-zerowidth" ${v('tp-clean-zerowidth','on')==='on'?'checked':''} /><span>Zero-width &amp; private-use chars</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-citations" ${v('tp-clean-citations','on')==='on'?'checked':''} /><span>Citation tags (【…】, citeturn)</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-unescape" ${v('tp-clean-unescape','on')==='on'?'checked':''} /><span>Unescape markdown (\*)</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-lists" ${v('tp-clean-lists','on')==='on'?'checked':''} /><span>Normalize list markers (1/., 1/, 1、, bullets)</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-wrapper" ${v('tp-clean-wrapper','off')==='on'?'checked':''} /><span>Strip code-fence wrapper</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-frontmatter" ${v('tp-clean-frontmatter','off')==='on'?'checked':''} /><span>Strip YAML front matter</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-preamble" ${v('tp-clean-preamble','off')==='on'?'checked':''} /><span>Remove leading assistant preamble</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-trailer" ${v('tp-clean-trailer','off')==='on'?'checked':''} /><span>Remove trailing assistant sign-off</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-aiboilerplate" ${v('tp-clean-aiboilerplate','off')==='on'?'checked':''} /><span>Remove "as an AI" lines</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-collapse" ${v('tp-clean-collapse','on')==='on'?'checked':''} /><span>Collapse excess blank lines</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-emdash" ${v('tp-clean-emdash','off')==='on'?'checked':''} /><span>Em dashes to hyphens</span></label>
-            <label class="tp-check"><input type="checkbox" data-util="tp-clean-smartquotes" ${v('tp-clean-smartquotes','off')==='on'?'checked':''} /><span>Smart quotes to straight</span></label>
-          </div>
-          <p class="field-help" style="margin:6px 0 0">Use <span class="mono">Clean AI text</span> to preview the result in the editor first.</p>
         </div>
 
         <div class="tp-section">
@@ -24386,6 +24562,71 @@ document.addEventListener('input', (e) => {
   if (e.target && e.target.id === 'util-stem-width') {
     const el = document.getElementById('util-stem-width-val');
     if (el) el.textContent = e.target.value + '%';
+  }
+});
+
+// Text to paper: live preview + image / cover file pickers (delegated so they
+// survive re-renders).
+let tpLiveTimer = null;
+function tpReadFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Could not read the file'));
+    reader.readAsDataURL(file);
+  });
+}
+document.addEventListener('input', (e) => {
+  const target = e.target;
+  if (!target || !target.matches || !target.matches('[data-util="tp-text"]')) return;
+  const live = document.querySelector('[data-util="tp-live"]');
+  if (!live || live.value !== 'on') return;
+  clearTimeout(tpLiveTimer);
+  tpLiveTimer = setTimeout(() => {
+    if (document.body.contains(target) && document.querySelector('[data-util="tp-live"]')?.value === 'on') {
+      utilTextPaper().catch((err) => console.warn('[textpaper] live preview failed', err));
+    }
+  }, 850);
+});
+document.addEventListener('change', async (e) => {
+  const target = e.target;
+  if (!target || !target.id) return;
+  if (target.id === 'tp-image-file') {
+    const file = target.files && target.files[0];
+    target.value = '';
+    if (!file) return;
+    try {
+      const dataUrl = await tpReadFileAsDataUrl(file);
+      const ta = document.querySelector('[data-util="tp-text"]');
+      if (!ta) return;
+      const alt = file.name.replace(/\.[^.]+$/, '').replace(/[\[\]]/g, '').slice(0, 80) || 'image';
+      const snippet = '\n![' + alt + '](' + dataUrl + ')\n';
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      ta.value = ta.value.slice(0, start) + snippet + ta.value.slice(end);
+      ta.selectionStart = ta.selectionEnd = start + snippet.length;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      toast('Image inserted', file.name, 'success');
+    } catch (err) {
+      toast('Image failed', err?.message || 'Could not read that image.', 'error');
+    }
+    return;
+  }
+  if (target.id === 'tp-cover-file') {
+    const file = target.files && target.files[0];
+    target.value = '';
+    if (!file) return;
+    try {
+      const dataUrl = await tpReadFileAsDataUrl(file);
+      const field = document.querySelector('[data-util="tp-cover-logo"]');
+      if (field) {
+        field.value = dataUrl;
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      toast('Cover image ready', file.name, 'info');
+    } catch (err) {
+      toast('Cover image failed', err?.message || 'Could not read that image.', 'error');
+    }
   }
 });
 

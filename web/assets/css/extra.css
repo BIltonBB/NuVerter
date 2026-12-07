@@ -970,6 +970,7 @@
 .tp-preset:active { transform: translateY(1px); }
 .tp-preset.is-active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-text); }
 .tp-preset.is-ghost { border-style: dashed; color: var(--text-3); }
+.tp-preset.is-saved { border-color: var(--accent-border); color: var(--accent-text); background: var(--accent-soft); }
 .tp-export-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 2px; }
 .tp-export-bar .btn { display: inline-flex; align-items: center; gap: 6px; }
 .tp-export-bar .btn svg { width: 14px; height: 14px; }
