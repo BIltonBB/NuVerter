@@ -23,7 +23,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
    Payment Link, Midtrans/Xendit, etc.). Leave '' to keep the unlock.
    ---------------------------------------------------------------- */
 const PAYMENT_URL = 'https://sociabuzz.com/biltonb/shop';
-const APP_VERSION = '1.1.51';
+const APP_VERSION = '1.1.52';
 const APP_DOWNLOAD_URL = 'https://github.com/BIltonBB/NuVerter/releases/latest'; // Desktop app (versioned release assets)
 
 function icon(name, cls = '') {
@@ -17952,7 +17952,20 @@ async function detectDesktopUpdate() {
 
 async function installDesktopUpdate(info) {
   try {
-    await info.bridge.inv.call(info.bridge.bind, 'install_update', { url: info.url });
+    const result = await info.bridge.inv.call(info.bridge.bind, 'install_update', { url: info.url });
+    if (isMobileRuntime() && typeof result === 'string' && result) {
+      // Android: the APK is in the app cache; let the system installer take over.
+      try {
+        let allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
+        if (!allowed) {
+          await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|request_install_permission');
+          allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
+        }
+        if (allowed) {
+          await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|install', { path: result });
+        }
+      } catch {}
+    }
     return true;
   } catch {
     try { await info.bridge.inv.call(info.bridge.bind, 'open_url', { url: info.url }); } catch {}
@@ -17968,10 +17981,10 @@ function showUpdateModal(info) {
   modal.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.5);backdrop-filter:blur(4px)';
   modal.innerHTML = '<div style="background:var(--surface);border:1px solid var(--border-strong);border-radius:16px;padding:24px;max-width:360px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,.4)">' +
     '<h3 style="margin:0 0 8px;font-size:18px">Update available</h3>' +
-    '<p style="margin:0 0 16px;font-size:13px;color:var(--text-2)">NuVerter ' + info.version + ' is available. ' + (mobile ? 'Download the new APK from GitHub?' : 'Update now?') + '</p>' +
+    '<p style="margin:0 0 16px;font-size:13px;color:var(--text-2)">NuVerter ' + info.version + ' is available. ' + (mobile ? 'Download the new APK and open the installer?' : 'Update now?') + '</p>' +
     '<div style="display:flex;gap:8px;justify-content:flex-end">' +
     '<button class="btn btn-ghost" id="upd-no">Not now</button>' +
-    '<button class="btn btn-primary" id="upd-yes">' + (mobile ? 'Download APK' : 'Update') + '</button>' +
+    '<button class="btn btn-primary" id="upd-yes">' + (mobile ? 'Install update' : 'Update') + '</button>' +
     '</div></div>';
   document.body.appendChild(modal);
   const close = () => modal.remove();
@@ -17995,7 +18008,7 @@ function showUpdateModal(info) {
     const btn = modal.querySelector('#upd-yes');
     if (btn) { btn.disabled = true; btn.textContent = 'Updating...'; }
     await installDesktopUpdate(info);
-    if (btn) btn.textContent = 'Opening download...';
+    if (btn) btn.textContent = isMobileRuntime() ? 'Opening installer...' : 'Opening download...';
     setTimeout(close, 1500);
   };
 }

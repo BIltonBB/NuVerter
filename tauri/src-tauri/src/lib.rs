@@ -306,10 +306,40 @@ async fn install_update(app: tauri::AppHandle, url: Option<String>) -> Result<()
     }
 }
 
-#[cfg(mobile)]
+#[cfg(target_os = "android")]
 #[tauri::command]
-async fn install_update(_app: tauri::AppHandle, _url: Option<String>) -> Result<(), String> {
-    Err("in-app updates are desktop only".to_string())
+async fn install_update(app: tauri::AppHandle, url: Option<String>) -> Result<String, String> {
+    // Android never installs silently: download the APK into the app cache and
+    // let the web layer hand the path to the system installer.
+    let url = url.ok_or_else(|| "missing APK download url".to_string())?;
+    let clean_url = url.split('?').next().unwrap_or("").to_lowercase();
+    if !clean_url.ends_with(".apk") {
+        return Err("update url is not an APK".to_string());
+    }
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("NuVerter-update.apk");
+    let target = path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let response = ureq::get(&url)
+            .set("User-Agent", "NuVerter")
+            .set("Accept", "application/octet-stream")
+            .call()
+            .map_err(|e| e.to_string())?;
+        let mut reader = response.into_reader();
+        let mut file = fs::File::create(&target).map_err(|e| e.to_string())?;
+        std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[cfg(all(mobile, not(target_os = "android")))]
+#[tauri::command]
+async fn install_update(_app: tauri::AppHandle, _url: Option<String>) -> Result<String, String> {
+    Err("in-app updates are desktop and Android only".to_string())
 }
 
 // Tauri stages each downloaded updater payload in %TEMP%\NuVerter-<ver>-updater-*.
@@ -587,13 +617,15 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_fs::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_android_installer::init());
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
     builder
-        .setup(|app| {
+        .setup(|_app| {
             #[cfg(target_os = "windows")]
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = _app.get_webview_window("main") {
                 let _ = window_vibrancy::apply_mica(&window, None);
             }
             Ok(())

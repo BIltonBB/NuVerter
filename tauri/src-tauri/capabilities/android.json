@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/android-schema.json",
+  "identifier": "android-installer",
+  "description": "Android only: hand a downloaded APK to the system package installer.",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": ["android-installer:default"]
+}

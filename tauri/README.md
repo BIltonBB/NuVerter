@@ -30,6 +30,11 @@ cargo tauri android dev          # run on a device / emulator
 cargo tauri android build --apk  # release APK in src-tauri/gen/android/app/build/outputs/apk
 ```
 
+`src-tauri/gen/android` is generated per machine by `tauri android init` and is
+gitignored (a committed copy baked Windows-only paths into the Linux CI build).
+Re-run `cargo tauri android init` after pulling changes that add mobile plugins
+or dependencies.
+
 Launcher icons live in `src-tauri/gen/android/app/src/main/res`. Regenerate them with
 `node tauri/scripts/make-android-icons.mjs` (or `npm run icons:android` from the repo
 root), which redraws the brand mark at every density: a proper adaptive icon (gradient
