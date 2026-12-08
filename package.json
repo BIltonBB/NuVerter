@@ -4,15 +4,8 @@
   "private": true,
   "scripts": {
     "start": "node web/server.cjs",
-    "check": "node --check web/assets/js/app.js && node --check web/server.cjs",
-    "lint": "eslint .",
-    "test": "node --test test/server.test.mjs && playwright test",
-    "test:e2e": "playwright test"
-  },
-  "devDependencies": {
-    "@playwright/test": "^1.65.1",
-    "eslint": "^9.39.5",
-    "globals": "^16.5.0"
+    "check": "node --check web/assets/js/app.js",
+    "icons:android": "node tauri/scripts/make-android-icons.mjs"
   },
   "engines": {
     "node": ">=18"

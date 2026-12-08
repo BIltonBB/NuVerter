@@ -10,9 +10,12 @@ body.has-bg-gradient { background: var(--bg-gradient) !important; }
 body.has-bg-gradient .ambient { opacity: .35; }
 :root { --shadow-multiplier: var(--shadow-scale, 1); }
 .btn, .card, .stage-card, .modal { border-style: var(--border-style, solid); }
-.modal, .stage-card { backdrop-filter: blur(var(--backdrop-blur, 0px)); }
+.modal, .stage-card { backdrop-filter: var(--backdrop-filter, none); }
 .stage-card, .panel { opacity: var(--panel-opacity, 1); }
-*, *::before, *::after { transition-duration: calc(var(--anim-scale, 1) * 150ms) !important; }
+/* Only the duration is global; transition-property stays `none` unless a component
+   declares its own transition. Without this every element animated every property
+   for 150 ms on every style change, which is a full document-wide recalculation. */
+*, *::before, *::after { transition-duration: calc(var(--anim-scale, 1) * 150ms) !important; transition-property: none; }
 .wf-node, #wf-svg, #wf-svg line { transition: none !important; }
 .reduce-motion *, .reduce-motion *::before, .reduce-motion *::after { transition-duration: 0ms !important; }
 .motion-off *, .motion-off *::before, .motion-off *::after { transition: none !important; animation: none !important; }
@@ -49,8 +52,39 @@ body.has-bg-gradient .ambient { opacity: .35; }
   position: absolute;
   inset: 0;
   background: linear-gradient(90deg, transparent, rgba(255,255,255,.25), transparent);
-  animation: nu-shimmer 1.8s linear infinite;
+  transform: translateX(-100%);
+  animation: nu-sheen 1.8s linear infinite;
+}
+@keyframes nu-sheen {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 
+
+/* ---------- low-power mode (auto-detected) ----------
+   Phones, tablets and low-core machines drop the decorative layers that keep the GPU
+   busy on an idle screen: the blurred ambient blobs and every infinite micro-animation.
+   Functional spinners are untouched. */
+html.perf-low .ambient,
+html.perf-low .ambient-grid,
+html.perf-low .progress-bar::after { display: none !important; }
+html.perf-low .is-live,
+html.perf-low .live-dot,
+html.perf-low .skeleton,
+html.perf-low .status-dot.is-busy,
+html.perf-low .status-dot.is-loading,
+html.perf-low .wf-node-pulse,
+html.perf-low .wf-status-dot.is-running,
+html.perf-low .rec-dot,
+html.perf-low .rec-pulse,
+html.perf-low .wf-node.is-running { animation: none !important; }
+html.perf-low .wf-edge-flow,
+html.perf-low .wf-edge.is-live { animation: none !important; }
+
 .tauri-native { background: transparent !important; }
-.tauri-native .workspace, .tauri-native .stage-card { background: rgba(255,255,255,0.06) !important; backdrop-filter: blur(8px); }
+.tauri-native .workspace, .tauri-native .stage-card { background: rgba(255,255,255,0.06) !important; }
+/* The native shell runs the system WebView, where a blurred translucent panel costs far
+   more than it looks. Keep the shell opaque on phones and tablets. */
+html[data-mobile="true"].tauri-native { background: var(--bg) !important; }
+html[data-mobile="true"].tauri-native .workspace,
+html[data-mobile="true"].tauri-native .stage-card { background: var(--surface) !important; }

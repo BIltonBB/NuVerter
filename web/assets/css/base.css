@@ -212,7 +212,8 @@ html.appearance-glow-off .ambient { display: none; }
   position: absolute;
   display: block;
   border-radius: 50%;
-  filter: blur(20px);
+  /* blur() removed: the radial gradient is already soft, and the filter forced two
+     full-viewport GPU layers on every composited frame. */
 }
 .ambient-glow-a {
   width: 62vw;
@@ -566,9 +567,9 @@ html.appearance-glow-off .ambient { display: none; }
   gap: 14px;
   padding: 0 28px;
   border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg) 82%, transparent);
-  backdrop-filter: blur(8px) saturate(120%);
-  -webkit-backdrop-filter: blur(8px) saturate(120%);
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
+  /* backdrop-filter removed: nothing ever scrolls under the top bar, so the blur only
+     bought permanent GPU readback on the launcher surface. */
 }
 .crumbs {
   display: flex;
@@ -832,7 +833,7 @@ html.reduce-motion *, html.reduce-motion *::before, html.reduce-motion *::after 
 /* nav search */
 .nav-search{display:flex;align-items:center;gap:8px;margin:8px 12px 4px;padding:6px 10px;border:1px solid var(--border);border-radius:var(--ctrl-radius);background:var(--surface-2);}.nav-search .icon{width:14px;height:14px;opacity:.6;flex-shrink:0;}.nav-search input{border:0;background:transparent;color:var(--text);font-size:13px;width:100%;outline:none;}
 /* themed update prompt */
-.nv-update-prompt{position:fixed;top:16px;right:16px;z-index:99999;display:flex;flex-direction:column;gap:10px;padding:14px 16px;border-radius:var(--radius-lg);background:var(--surface);color:var(--text);border:1px solid var(--border-strong);box-shadow:0 8px 30px rgba(0,0,0,.25);min-width:260px;max-width:320px;backdrop-filter:blur(8px);}.nv-update-copy{display:flex;flex-direction:column;gap:4px;}.nv-update-copy strong{font-size:14px;}.nv-update-copy span{font-size:12px;color:var(--text-2);}.nv-update-actions{display:flex;justify-content:flex-end;gap:8px;}
+.nv-update-prompt{position:fixed;top:16px;right:16px;z-index:99999;display:flex;flex-direction:column;gap:10px;padding:14px 16px;border-radius:var(--radius-lg);background:var(--surface);color:var(--text);border:1px solid var(--border-strong);box-shadow:0 8px 30px rgba(0,0,0,.25);min-width:260px;max-width:320px;}.nv-update-copy{display:flex;flex-direction:column;gap:4px;}.nv-update-copy strong{font-size:14px;}.nv-update-copy span{font-size:12px;color:var(--text-2);}.nv-update-actions{display:flex;justify-content:flex-end;gap:8px;}
 .nv-update-banner{position:fixed;top:0;left:0;right:0;z-index:9999;display:none;align-items:center;justify-content:space-between;gap:10px;padding:8px 14px;background:var(--surface);color:var(--text);font-size:12px;font-weight:600;box-shadow:0 2px 10px rgba(0,0,0,.25);border-bottom:1px solid var(--border-strong);}
 
 /* ---------- custom scrollbars ---------- */

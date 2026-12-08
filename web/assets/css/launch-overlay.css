@@ -1,7 +1,7 @@
 /* Launch overlay — major app picker (theme-aware) */
 .launch-overlay { position: fixed; inset: 0; z-index: 90; display: flex; align-items: center; justify-content: center; padding: 20px; }
 .launch-overlay[hidden] { display: none; }
-.launch-backdrop { position: absolute; inset: 0; background: radial-gradient(1200px 700px at 50% -20%, var(--accent-soft), transparent 60%), color-mix(in srgb, var(--bg) 70%, transparent); backdrop-filter: blur(28px) saturate(1.5); -webkit-backdrop-filter: blur(28px) saturate(1.5); }
+.launch-backdrop { position: absolute; inset: 0; background: radial-gradient(1200px 700px at 50% -20%, var(--accent-soft), transparent 60%), color-mix(in srgb, var(--bg) 97%, transparent); }
 .launch-panel { position: relative; width: min(1040px, 100%); max-height: 88vh; overflow: auto; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 24px; box-shadow: var(--shadow-lg); padding: 32px; }
 .launch-panel::-webkit-scrollbar { width: 8px; }
 .launch-panel::-webkit-scrollbar-track { background: transparent; }

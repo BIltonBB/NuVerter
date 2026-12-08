@@ -144,6 +144,12 @@ jobs:
             tauri android init --ci
           fi
 
+      - name: Generate launcher icons
+        # `android init` rebuilds the res/ folder from the square desktop icon, which makes
+        # Android mask a full-bleed rounded square over a white background. Redraw the
+        # adaptive layers after it so the APK ships the real NuVerter icon.
+        run: node tauri/scripts/make-android-icons.mjs
+
       - name: Configure release signing
         if: env.ANDROID_KEY_BASE64 != ''
         working-directory: tauri/src-tauri/gen/android

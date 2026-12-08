@@ -30,6 +30,13 @@ cargo tauri android dev          # run on a device / emulator
 cargo tauri android build --apk  # release APK in src-tauri/gen/android/app/build/outputs/apk
 ```
 
+Launcher icons live in `src-tauri/gen/android/app/src/main/res`. Regenerate them with
+`node tauri/scripts/make-android-icons.mjs` (or `npm run icons:android` from the repo
+root), which redraws the brand mark at every density: a proper adaptive icon (gradient
+background layer plus a foreground whose glyph stays inside the 72dp safe zone) and the
+legacy square/round fallbacks. Re-run it after a brand change, or after
+`tauri android init` recreates the Android project.
+
 `tauri/src-tauri/src/lib.rs` is the shared entry point; `main.rs` only launches
 it on desktop. Desktop-only features (the signed updater, the Mica window
 effect and the folder picker) are behind cfg gates, so the same crate compiles
@@ -82,6 +89,36 @@ Swap the target and task for other ABIs (`-t x86_64` with
 Debug APKs are large (the unstripped library is ~147 MB); release builds strip
 it. Enabling Windows Developer Mode removes the manual step. The release
 workflow runs on Linux and does not need it.
+
+### Local emulator (Windows)
+
+There is one Android emulator on this machine, and it is the headless one:
+the SDK `emulator` plus the `nvtest` AVD (x86_64, `android-36`) installed with
+the portable toolchain under `%LOCALAPPDATA%\NuVerterToolchain` on 2026-11-25
+(`emulator-install2.log`, system image, then the AVD). That session ran the APK
+on it and captured it with adb, which is where `.freebuff/emulator-*.png`
+(1080x2400, device framebuffer) came from — and where the `UnsatisfiedLinkError`
+note above was found. No other emulator is installed: BlueStacks, LDPlayer
+(`D:\LDPlayer` is an empty folder), Nox, Genymotion, WSA, Docker, WSL and other
+AVD directories were all checked.
+
+It runs without a window:
+
+```bash
+source tauri/scripts/android-env.sh
+emulator -avd nvtest -no-window -gpu swiftshader_indirect -no-snapshot-save &
+adb wait-for-device          # boot takes ~90 s on this laptop
+adb exec-out screencap -p > shot.png
+```
+
+AEHD — *try finding headless one*: on 2026-12-04 the emulator above exited with
+`x86_64 emulation currently requires hardware acceleration` (its hypervisor
+driver was gone), so Google's Android Emulator Hypervisor Driver 2.2 was
+installed: `sdkmanager "extras;google;Android_Emulator_Hypervisor_Driver"`, then
+`silent_install.bat` from that package as administrator. `emulator -accel-check`
+now reports `AEHD (version 2.2) is installed and usable`. Only that driver was
+added — no second emulator — and this note is the "try finding headless one"
+marker for it.
 
 ### Signing keys and GitHub secrets
 
