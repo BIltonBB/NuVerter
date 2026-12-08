@@ -18261,15 +18261,6 @@ function tpLum(hex) {
   return ((n >> 16 & 255) * 0.299 + (n >> 8 & 255) * 0.587 + (n & 255) * 0.114) / 255;
 }
 
-function tpLoadImage(src) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('image failed'));
-    img.src = src;
-  });
-}
-
 function tpRoundRect(ctx, x, y, w, h, r) {
   const rr = Math.max(0, Math.min(r, w / 2, h / 2));
   ctx.beginPath();
@@ -18314,17 +18305,6 @@ function tpLoadDraft() {
 
 function tpSaveDraft(text) {
   try { localStorage.setItem(TP_DRAFT_KEY, String(text || '')); } catch {}
-}
-
-const TP_USER_PRESETS_KEY = 'NuVerter-textpaper-user-presets';
-function tpLoadUserPresets() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(TP_USER_PRESETS_KEY) || '[]');
-    return Array.isArray(raw) ? raw.filter((p) => p && p.name && p.vals && typeof p.vals === 'object') : [];
-  } catch { return []; }
-}
-function tpSaveUserPresets(list) {
-  try { localStorage.setItem(TP_USER_PRESETS_KEY, JSON.stringify(Array.isArray(list) ? list : [])); } catch {}
 }
 
 function tpUpdateCharCount() {
@@ -18571,12 +18551,6 @@ function tpRuleRowHtml(rule) {
 function tpRulesHtml() {
   const rules = tpLoadRules();
   return (rules.length ? rules.map(tpRuleRowHtml).join('') : '<p class="field-help tp-rules-empty">No custom rules yet. Add one to transform, hide or style any text.</p>');
-}
-
-function tpUserPresetsHtml() {
-  const list = tpLoadUserPresets();
-  if (!list.length) return '';
-  return `<div class="tp-user-presets" id="tp-user-presets">${list.map((p, i) => `<span class="tp-user-preset"><button type="button" class="tp-preset" data-action="tp-apply-user-preset" data-preset-index="${i}">${esc(p.name)}</button><button type="button" class="tp-preset-del" data-action="tp-delete-user-preset" data-preset-index="${i}" title="Delete preset" aria-label="Delete preset">×</button></span>`).join('')}</div>`;
 }
 
 function tpReadRules() {
@@ -19678,14 +19652,12 @@ async function utilTextPaper() {
 
   pages.forEach((page, pi) => {
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(W * exportScale));
-    canvas.height = Math.max(1, Math.round(H * exportScale));
+    canvas.width = W; canvas.height = H;
     const ctx = canvas.getContext('2d');
-    ctx.scale(exportScale, exportScale);
     ctx.fillStyle = pcolor;
     ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = darkPaper ? 'rgba(255,255,255,' + (0.02 * textureStrength) + ')' : 'rgba(0,0,0,' + (0.02 * textureStrength) + ')';
-    for (let i = 0; i < Math.round(2000 * textureStrength); i++) ctx.fillRect(Math.random() * W, Math.random() * H, 1, 1);
+    ctx.fillStyle = darkPaper ? 'rgba(255,255,255,0.02)' : 'rgba(0,0,0,0.02)';
+    for (let i = 0; i < 2000; i++) ctx.fillRect(Math.random() * W, Math.random() * H, 1, 1);
 
     drawTexture(ctx);
 
@@ -20036,7 +20008,6 @@ async function utilTextPaper() {
     out.appendChild(wrap);
   });
 
-  const pdfName = fileName + '.pdf';
   const exportBar = document.createElement('div');
   exportBar.className = 'tp-export-bar';
   const pdfBtn = document.createElement('button');
@@ -20090,8 +20061,7 @@ async function utilTextPaper() {
     exportBar.appendChild(note);
   }
   out.insertBefore(exportBar, out.firstChild);
-  const cleanNote = cleaned.changes ? ' · cleaned ' + cleaned.changes + ' AI formatting trace' + (cleaned.changes === 1 ? '' : 's') : '';
-  toast('Paper ready', pages.length + ' page(s)' + cleanNote + '.', 'success');
+  toast('Paper ready', pages.length + ' page(s).', 'success');
 }
 
 function tpCanvasPngBytes(canvas) {
@@ -20106,6 +20076,8 @@ async function tpExportPdf(canvases, meta, filename) {
   if (!canvases.length) throw new Error('Render the paper first.');
   const { PDFDocument } = await getPdfLib();
   const doc = await PDFDocument.create();
+  const w = canvases[0].width * 0.75;
+  const h = canvases[0].height * 0.75;
   const m = meta || {};
   doc.setTitle(m.title || 'Text to paper');
   if (m.author) doc.setAuthor(m.author);
@@ -20222,6 +20194,14 @@ function tpSampleText() {
 }
 
 function utilTextPaperBody() {
+  const cfg = tpLoadConfig();
+  const v = (key, def) => { const x = cfg[key]; return x === undefined || x === null || x === '' ? def : x; };
+  const sv = (key, def) => { const x = String(v(key, def)); return /^#[0-9a-f]{6}$/i.test(x) ? x : def; };
+  const field = (label, control, wide = false) => `<div class="field${wide ? ' tp-field-wide' : ''}"><div class="field-head"><span class="field-label">${esc(label)}</span></div>${control}</div>`;
+  const select = (key, label, opts, def, wide = false) => field(label, `<select class="select" data-util="${key}">${opts.map(([val, text]) => `<option value="${esc(val)}"${String(v(key, def)) === String(val) ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>`, wide);
+  const number = (key, label, def, attrs = '', wide = false) => field(label, `<input class="input" type="number" value="${esc(v(key, def))}" data-util="${key}" ${attrs} />`, wide);
+  const text = (key, label, def, attrs = '', wide = false) => field(label, `<input class="input" type="text" value="${esc(v(key, def))}" data-util="${key}" ${attrs} />`, wide);
+  const color = (key, label, def, wide = false) => field(label, `<input type="color" value="${sv(key, def)}" data-util="${key}" />`, wide);
   const presets = tpPresetButtonsHtml();
   return `
     <div class="stage-card">
