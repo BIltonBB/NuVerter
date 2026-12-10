@@ -23,7 +23,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
    Payment Link, Midtrans/Xendit, etc.). Leave '' to keep the unlock.
    ---------------------------------------------------------------- */
 const PAYMENT_URL = 'https://sociabuzz.com/biltonb/shop';
-const APP_VERSION = '1.1.52';
+const APP_VERSION = '1.1.54';
 const APP_DOWNLOAD_URL = 'https://github.com/BIltonBB/NuVerter/releases/latest'; // Desktop app (versioned release assets)
 
 function icon(name, cls = '') {
@@ -15920,6 +15920,17 @@ npm run build</pre>
 }
 
 async function openAndroidAppInfo() {
+  if (window.NV_MOBILE && (window.__TAURI__ || window.__TAURI_INTERNALS__)) {
+    // Inside the APK, use the same in-app installer as the update prompt.
+    // A browser download would just dump another APK into Downloads.
+    const info = await detectDesktopUpdate();
+    if (!info) {
+      toast('Up to date', 'You are already on the latest Android build.', 'success');
+      return;
+    }
+    showUpdateModal(info);
+    return;
+  }
   const releasesUrl = APP_DOWNLOAD_URL;
   try {
     const res = await fetch('https://api.github.com/repos/BIltonBB/NuVerter/releases?per_page=10', { cache: 'no-store' });
@@ -17986,41 +17997,69 @@ async function waitForTauriBridge(maxTries = 100) {
 async function detectDesktopUpdate() {
   const bridge = await waitForTauriBridge();
   if (!bridge) return null;
+  const mobile = isMobileRuntime();
   let newVersion = null;
   let latestUrl = 'https://github.com/BIltonBB/NuVerter/releases/latest';
   try {
     const v = await bridge.inv.call(bridge.bind, 'check_update');
     if (v) newVersion = String(v);
   } catch {}
-  if (!newVersion) {
+  if (!newVersion || mobile) {
     try {
       const installed = await bridge.inv.call(bridge.bind, 'get_app_version');
       const latest = await fetchLatestGitHubRelease();
       if (latest && cmpVersions(latest.version, installed) > 0) {
         newVersion = latest.version;
-        latestUrl = (isMobileRuntime() && latest.apkUrl) ? latest.apkUrl : latest.url;
+        // Android installs the APK in-app. Never use the release page as the
+        // update target: that opens a browser instead of the system installer.
+        latestUrl = mobile ? (latest.apkUrl || '') : latest.url;
       }
     } catch {}
   }
-  return newVersion ? { version: newVersion, url: latestUrl, bridge } : null;
+  if (!newVersion) return null;
+  // The Android job can finish after the desktop job, so an update may be
+  // announced before its APK is attached. Wait for it rather than falling back
+  // to GitHub.
+  if (mobile && !/\.apk(?:[?#]|$)/i.test(latestUrl || '')) return null;
+  return { version: newVersion, url: latestUrl, bridge };
 }
 
 async function installDesktopUpdate(info) {
-  try {
-    const result = await info.bridge.inv.call(info.bridge.bind, 'install_update', { url: info.url });
-    if (isMobileRuntime() && typeof result === 'string' && result) {
-      // Android: the APK is in the app cache; let the system installer take over.
-      try {
-        let allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
-        if (!allowed) {
-          await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|request_install_permission');
-          allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
-        }
-        if (allowed) {
-          await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|install', { path: result });
-        }
-      } catch {}
+  if (isMobileRuntime()) {
+    if (!/\.apk(?:[?#]|$)/i.test(info.url || '')) {
+      toast('APK not ready', 'The new APK is not on the release yet. Try again shortly.', 'info');
+      return false;
     }
+    let path;
+    try {
+      path = await info.bridge.inv.call(info.bridge.bind, 'install_update', { url: info.url });
+    } catch (e) {
+      toast('Download failed', String(e?.message || e || 'Could not download the APK.'), 'error');
+      return false;
+    }
+    if (typeof path !== 'string' || !path) {
+      toast('Install failed', 'The APK path was missing.', 'error');
+      return false;
+    }
+    try {
+      let allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
+      if (!allowed) {
+        await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|request_install_permission');
+        allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
+      }
+      if (!allowed) {
+        toast('Permission needed', 'Allow NuVerter to install unknown apps, then tap Update again.', 'info');
+        return false;
+      }
+      await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|install', { path });
+      return true;
+    } catch (e) {
+      toast('Install failed', String(e?.message || e || 'Could not open the installer.'), 'error');
+      return false;
+    }
+  }
+  try {
+    await info.bridge.inv.call(info.bridge.bind, 'install_update', { url: info.url });
     return true;
   } catch {
     try { await info.bridge.inv.call(info.bridge.bind, 'open_url', { url: info.url }); } catch {}
@@ -18054,16 +18093,23 @@ function showUpdateModal(info) {
     badge.onclick = async () => {
       badge.disabled = true;
       badge.textContent = '...';
-      await installDesktopUpdate(info);
-      badge.remove();
+      const ok = await installDesktopUpdate(info);
+      if (ok) badge.remove();
+      else { badge.disabled = false; badge.textContent = '^'; }
     };
     document.body.appendChild(badge);
   };
   modal.querySelector('#upd-yes').onclick = async () => {
     const btn = modal.querySelector('#upd-yes');
     if (btn) { btn.disabled = true; btn.textContent = 'Updating...'; }
-    await installDesktopUpdate(info);
-    if (btn) btn.textContent = isMobileRuntime() ? 'Opening installer...' : 'Opening download...';
+    const ok = await installDesktopUpdate(info);
+    if (!ok) {
+      // Keep the modal open so a failed download or denied permission can be
+      // retried. Never open a browser for an Android update.
+      if (btn) { btn.disabled = false; btn.textContent = mobile ? 'Try again' : 'Retry'; }
+      return;
+    }
+    if (btn) btn.textContent = mobile ? 'Installer opened' : 'Opening download...';
     setTimeout(close, 1500);
   };
 }

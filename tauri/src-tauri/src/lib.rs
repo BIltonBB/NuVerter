@@ -320,7 +320,8 @@ async fn install_update(app: tauri::AppHandle, url: Option<String>) -> Result<St
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("NuVerter-update.apk");
     let target = path.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    let written = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+        use std::io::Write;
         let response = ureq::get(&url)
             .set("User-Agent", "NuVerter")
             .set("Accept", "application/octet-stream")
@@ -328,11 +329,16 @@ async fn install_update(app: tauri::AppHandle, url: Option<String>) -> Result<St
             .map_err(|e| e.to_string())?;
         let mut reader = response.into_reader();
         let mut file = fs::File::create(&target).map_err(|e| e.to_string())?;
-        std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
-        Ok(())
+        let written = std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        Ok(written)
     })
     .await
     .map_err(|e| e.to_string())??;
+    if written == 0 {
+        let _ = fs::remove_file(&path);
+        return Err("the APK download was empty".to_string());
+    }
     Ok(path.to_string_lossy().into_owned())
 }
 
