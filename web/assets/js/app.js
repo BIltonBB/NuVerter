@@ -162,6 +162,24 @@ function uniqueQueueOutputName(name) {
 
 let mobileSaveInFlight = false;
 
+// Keep a handle on every blob URL this tab creates. Android WebViews ignore
+// <a download>, and CSP can block fetch(blob:), so the click interceptor below
+// needs the original Blob rather than having to fetch the URL back.
+const blobUrlRegistry = new Map();
+const createObjectURLNative = URL.createObjectURL;
+const revokeObjectURLNative = URL.revokeObjectURL;
+URL.createObjectURL = function (blob) {
+  const url = createObjectURLNative.call(URL, blob);
+  blobUrlRegistry.set(url, blob);
+  // Previews are short-lived; do not keep an unbounded set of Blobs alive.
+  if (blobUrlRegistry.size > 64) blobUrlRegistry.delete(blobUrlRegistry.keys().next().value);
+  return url;
+};
+URL.revokeObjectURL = function (url) {
+  blobUrlRegistry.delete(url);
+  return revokeObjectURLNative.call(URL, url);
+};
+
 // Android WebView ignores <a download>, so ask the system for a destination
 // (ACTION_CREATE_DOCUMENT) and stream the bytes into the returned content:// URI.
 // Resolves 'saved', 'cancelled' or throws on a real write failure.
@@ -209,11 +227,48 @@ function downloadBlob(blob, name) {
   const a = document.createElement('a');
   a.href = url;
   a.download = fileName;
+  a.dataset.nvDownloadHandled = '1';
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 8000);
 }
+
+// The Android WebView ignores <a download> too, including the blob:/data: links
+// the utility tools build (image frames, PDF pages, ZIPs, ...). Route those
+// clicks through the native save flow. Desktop keeps the browser's normal
+// <a download> behaviour, and downloadBlob's own links are tagged so they can
+// never be intercepted a second time.
+function blobFromDownloadHref(href) {
+  if (/^blob:/i.test(href)) {
+    if (blobUrlRegistry.has(href)) return Promise.resolve(blobUrlRegistry.get(href));
+    return fetch(href).then((response) => response.blob());
+  }
+  const split = href.indexOf(',');
+  const meta = href.slice(5, split);
+  const raw = href.slice(split + 1);
+  const mime = (/^([^;]*)/.exec(meta)?.[1] || 'application/octet-stream');
+  if (/;base64$/i.test(meta)) {
+    const binary = atob(raw);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return Promise.resolve(new Blob([bytes], { type: mime }));
+  }
+  return Promise.resolve(new Blob([decodeURIComponent(raw)], { type: mime }));
+}
+
+document.addEventListener('click', (event) => {
+  if (!window.NV_MOBILE || !window.__TAURI__ || event.defaultPrevented) return;
+  const a = event.target?.closest?.('a[download]');
+  if (!a || a.dataset.nvDownloadHandled) return;
+  const href = a.getAttribute('href') || '';
+  if (!/^(blob:|data:)/i.test(href)) return;
+  event.preventDefault();
+  Promise.resolve()
+    .then(() => blobFromDownloadHref(href))
+    .then((blob) => downloadBlob(blob, a.download || 'download'))
+    .catch(() => toast('Could not save file', 'The download could not be prepared.', 'error'));
+}, true);
 
 async function copyText(text) {
   try {
@@ -1964,7 +2019,7 @@ async function loadHistory() {
   if (state.tool === 'history') renderView();
 }
 
-async function registerOutput({ tool, sourceName, blob, name, mime, sourceSize = 0, meta = {} }) {
+async function registerOutput({ tool, sourceName, blob, name, mime, sourceSize = 0, meta = {}, autoDownload = true }) {
   const record = {
     id: uid(),
     tool,
@@ -1995,7 +2050,7 @@ async function registerOutput({ tool, sourceName, blob, name, mime, sourceSize =
   }
   updateChrome();
   if (state.tool === 'history') renderHistoryList();
-  if (state.prefs.autoDownload) downloadBlob(blob, name);
+  if (autoDownload && state.prefs.autoDownload) downloadBlob(blob, name);
   return record;
 }
 
@@ -20110,16 +20165,12 @@ async function tpExportPdf(canvases, meta, filename) {
   const pdf = await doc.save();
   const blob = new Blob([pdf], { type: 'application/pdf' });
   const name = filename || 'text-to-paper.pdf';
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  // One save entry point: <a download> on desktop, the native save dialog on
+  // mobile WebViews (which ignore <a download>). History records the result
+  // without triggering a second download.
+  downloadBlob(blob, name);
   try {
-    await registerOutput({ tool: 'textpaper', sourceName: 'text', blob, name, mime: 'application/pdf' });
+    await registerOutput({ tool: 'textpaper', sourceName: 'text', blob, name, mime: 'application/pdf', autoDownload: false });
   } catch {}
 }
 
@@ -20134,16 +20185,9 @@ async function tpExportZip(canvases, filename) {
   const zipped = fflate.zipSync(entries, { level: 6 });
   const blob = new Blob([zipped], { type: 'application/zip' });
   const name = base + '.zip';
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  downloadBlob(blob, name);
   try {
-    await registerOutput({ tool: 'textpaper', sourceName: 'text', blob, name, mime: 'application/zip' });
+    await registerOutput({ tool: 'textpaper', sourceName: 'text', blob, name, mime: 'application/zip', autoDownload: false });
   } catch {}
 }
 
