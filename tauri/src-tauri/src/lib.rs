@@ -261,12 +261,18 @@ fn save_to_uri(_app: tauri::AppHandle, _request: tauri::ipc::Request<'_>) -> Res
 #[tauri::command]
 fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
+    // Rust-side opener calls bypass the capability scope, so enforce the
+    // allowlist here: only https links (all callers link to GitHub releases).
+    let parsed = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("only https links can be opened".to_string());
+    }
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[cfg(desktop)]
 #[tauri::command]
-async fn install_update(app: tauri::AppHandle, url: Option<String>) -> Result<(), String> {
+async fn install_update(app: tauri::AppHandle, url: Option<String>, version: Option<String>) -> Result<(), String> {
     let log = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")).join("install-error.log");
     let (invoke_result, open_url) = (
         async {
@@ -276,6 +282,13 @@ async fn install_update(app: tauri::AppHandle, url: Option<String>) -> Result<()
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "no update available".to_string())?;
+            // Install exactly the version the user confirmed in the prompt, not
+            // whatever the manifest serves at install time.
+            if let Some(expected) = &version {
+                if &update.version != expected {
+                    return Err(format!("update version mismatch: expected {expected}, got {}", update.version));
+                }
+            }
             update
                 .download_and_install(|_, _| {}, || {})
                 .await
@@ -312,17 +325,32 @@ async fn install_update(app: tauri::AppHandle, url: Option<String>) -> Result<St
     // Android never installs silently: download the APK into the app cache and
     // let the web layer hand the path to the system installer.
     let url = url.ok_or_else(|| "missing APK download url".to_string())?;
-    let clean_url = url.split('?').next().unwrap_or("").to_lowercase();
-    if !clean_url.ends_with(".apk") {
+    // Trust boundary: only ever download an APK from an https GitHub link.
+    let parsed = tauri::Url::parse(&url).map_err(|e| format!("invalid update url: {e}"))?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
+        return Err("update url is not a GitHub HTTPS link".to_string());
+    }
+    if !parsed.path().to_lowercase().ends_with(".apk") {
         return Err("update url is not an APK".to_string());
     }
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("NuVerter-update.apk");
-    let target = path.clone();
-    let written = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+    // Download beside the final path and rename only after validation, so a
+    // failed or partial transfer can never be handed to the installer.
+    let part = dir.join("NuVerter-update.apk.part");
+    let target = part.clone();
+    let written = match tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
         use std::io::Write;
-        let response = ureq::get(&url)
+        // Overall deadline plus per-read stall detection (timeout_read alone
+        // would let a trickling server hang forever).
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(600))
+            .timeout_connect(std::time::Duration::from_secs(30))
+            .timeout_read(std::time::Duration::from_secs(60))
+            .build();
+        let response = agent
+            .get(&url)
             .set("User-Agent", "NuVerter")
             .set("Accept", "application/octet-stream")
             .call()
@@ -334,11 +362,59 @@ async fn install_update(app: tauri::AppHandle, url: Option<String>) -> Result<St
         Ok(written)
     })
     .await
-    .map_err(|e| e.to_string())??;
+    {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            return Err(e.to_string());
+        }
+    };
     if written == 0 {
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&part);
         return Err("the APK download was empty".to_string());
     }
+    // An APK is a zip archive. Require the local-file-header magic AND an
+    // end-of-central-directory record landing exactly on EOF, which rejects
+    // HTML error pages and truncated downloads before the installer sees them.
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let valid = (|| -> Option<bool> {
+            let mut f = fs::File::open(&part).ok()?;
+            let len = f.metadata().ok()?.len();
+            if len < 22 {
+                return Some(false);
+            }
+            let mut head = [0u8; 4];
+            f.read_exact(&mut head).ok()?;
+            if head != [0x50, 0x4b, 0x03, 0x04] {
+                return Some(false);
+            }
+            let tail_len = len.min(65_557);
+            f.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+            let mut tail = vec![0u8; tail_len as usize];
+            f.read_exact(&mut tail).ok()?;
+            let sig = [0x50u8, 0x4b, 0x05, 0x06];
+            for i in (0..tail.len().saturating_sub(21)).rev() {
+                if tail[i..i + 4] == sig {
+                    let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as u64;
+                    if (len - tail_len) + i as u64 + 22 + comment_len == len {
+                        return Some(true);
+                    }
+                }
+            }
+            Some(false)
+        })()
+        .unwrap_or(false);
+        if !valid {
+            let _ = fs::remove_file(&part);
+            return Err("the APK download was corrupt".to_string());
+        }
+    }
+    fs::rename(&part, &path).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().into_owned())
 }
 

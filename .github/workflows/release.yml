@@ -35,6 +35,11 @@ jobs:
           (Get-Content $conf) -replace '"version":\s*"[^"]+"', ('"version": "' + $tag + '"') | Set-Content $conf
           $cargo = 'tauri/src-tauri/Cargo.toml'
           (Get-Content $cargo) -replace '^version = ".*"', ('version = "' + $tag + '"') | Set-Content $cargo
+          $appjs = 'web/assets/js/app.js'
+          (Get-Content $appjs) -replace "const APP_VERSION = '[^']+'", ("const APP_VERSION = '" + $tag + "'") | Set-Content $appjs
+          if ((Get-Content $conf -Raw) -notmatch [regex]::Escape('"version": "' + $tag + '"')) { throw "tauri.conf.json version sync failed" }
+          if ((Get-Content $cargo -Raw) -notmatch ('(?m)^version = "' + [regex]::Escape($tag) + '"')) { throw "Cargo.toml version sync failed" }
+          if ((Get-Content $appjs -Raw) -notmatch [regex]::Escape("const APP_VERSION = '" + $tag + "'")) { throw "app.js APP_VERSION sync failed" }
           Write-Host "Synced version to $tag"
 
       - name: Setup Node
@@ -55,7 +60,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "NuVerter ${{ github.ref_name }}"
           releaseBody: "Desktop installer plus the Android APK. See the assets to download and install this version."
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           projectPath: tauri
 
@@ -96,6 +101,12 @@ jobs:
           const cargoPath = 'tauri/src-tauri/Cargo.toml';
           const cargo = fs.readFileSync(cargoPath, 'utf8');
           fs.writeFileSync(cargoPath, cargo.replace(/^version = ".*"$/m, `version = "${tag}"`));
+          const appJsPath = 'web/assets/js/app.js';
+          const appJs = fs.readFileSync(appJsPath, 'utf8');
+          fs.writeFileSync(appJsPath, appJs.replace(/const APP_VERSION = '[^']+'/, `const APP_VERSION = '${tag}'`));
+          if (JSON.parse(fs.readFileSync(confPath, 'utf8')).version !== tag) throw new Error('tauri.conf.json version sync failed');
+          if (!new RegExp(`^version = "${tag}"`, 'm').test(fs.readFileSync(cargoPath, 'utf8'))) throw new Error('Cargo.toml version sync failed');
+          if (!fs.readFileSync(appJsPath, 'utf8').includes(`const APP_VERSION = '${tag}'`)) throw new Error('app.js APP_VERSION sync failed');
           console.log(`Synced version to ${tag}`);
           NODE
 
@@ -164,18 +175,21 @@ jobs:
         env:
           NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
+          # A tagged release must never ship a debug-signed APK: phones cannot
+          # update a release-signed install over it. Fail instead of falling back.
           if [ -f src-tauri/gen/android/keystore.properties ]; then
             tauri android build -t aarch64 --apk
           else
-            echo "::warning::ANDROID_KEY_BASE64 is not set - building a debug APK. Set the Android signing secrets so phones can update over an existing install."
-            tauri android build -t aarch64 --apk --debug
+            echo "::error::ANDROID_KEY_BASE64 is not set. Refusing to publish a debug-signed APK on a release tag."
+            exit 1
           fi
 
       - name: Name the APK
         run: |
-          APK=$(find tauri/src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -n 1)
-          if [ -z "$APK" ]; then echo "No APK produced" >&2; exit 1; fi
-          cp "$APK" "NuVerter_${GITHUB_REF_NAME#v}_android.apk"
+          APKS=$(find tauri/src-tauri/gen/android/app/build/outputs/apk -name '*.apk' 2>/dev/null)
+          COUNT=$(printf '%s' "$APKS" | grep -c . || true)
+          if [ "$COUNT" -ne 1 ]; then echo "Expected exactly one APK, found $COUNT" >&2; exit 1; fi
+          cp "$APKS" "NuVerter_${GITHUB_REF_NAME#v}_android.apk"
           ls -lh NuVerter_*_android.apk
 
       - name: Upload workflow artifact
@@ -191,3 +205,17 @@ jobs:
           tag_name: ${{ github.ref_name }}
           files: NuVerter_*_android.apk
           fail_on_unmatched_files: true
+
+  publish:
+    # The release stays a draft until BOTH the desktop installer and the APK are
+    # attached, so `releases/latest` (app update checks + updater endpoint) never
+    # points at an incomplete release.
+    needs: [build, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${{ github.ref_name }}" --repo "${{ github.repository }}" --draft=false

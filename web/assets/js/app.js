@@ -23,7 +23,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
    Payment Link, Midtrans/Xendit, etc.). Leave '' to keep the unlock.
    ---------------------------------------------------------------- */
 const PAYMENT_URL = 'https://sociabuzz.com/biltonb/shop';
-const APP_VERSION = '1.1.54';
+const APP_VERSION = '1.1.55';
 const APP_DOWNLOAD_URL = 'https://github.com/BIltonBB/NuVerter/releases/latest'; // Desktop app (versioned release assets)
 
 function icon(name, cls = '') {
@@ -15923,36 +15923,35 @@ async function openAndroidAppInfo() {
   if (window.NV_MOBILE && (window.__TAURI__ || window.__TAURI_INTERNALS__)) {
     // Inside the APK, use the same in-app installer as the update prompt.
     // A browser download would just dump another APK into Downloads.
-    const info = await detectDesktopUpdate();
-    if (!info) {
-      toast('Up to date', 'You are already on the latest Android build.', 'success');
-      return;
-    }
-    showUpdateModal(info);
+    const result = await checkForAppUpdate();
+    if (result.status === 'update') showUpdateModal(result);
+    else if (result.status === 'waiting-apk') toast('APK not ready yet', 'v' + result.version + ' is released but its Android build is still uploading. Try again shortly.', 'info');
+    else if (result.status === 'up-to-date') toast('Up to date', 'You are already on the latest Android build.', 'success');
+    else toast('Update check failed', 'Could not reach the release server. Try again later.', 'error');
     return;
   }
-  const releasesUrl = APP_DOWNLOAD_URL;
+  // Only ever offer the APK from the newest release. Walking back through older
+  // releases can silently hand the user an outdated build while a new one is
+  // still being built on CI.
   try {
-    const res = await fetch('https://api.github.com/repos/BIltonBB/NuVerter/releases?per_page=10', { cache: 'no-store' });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const rels = await res.json();
-    for (const rel of rels || []) {
-      const asset = (rel.assets || []).find((a) => /\.apk$/i.test(a.name || ''));
-      if (!asset) continue;
+    const latest = await fetchLatestGitHubRelease();
+    if (latest?.apkUrl) {
+      const name = latest.apkUrl.split('/').pop() || 'NuVerter.apk';
       const a = document.createElement('a');
-      a.href = asset.browser_download_url;
-      a.download = asset.name;
+      a.href = latest.apkUrl;
+      a.download = name;
       a.rel = 'noopener';
       document.body.appendChild(a);
       a.click();
       a.remove();
-      toast('Download started', asset.name + ' is downloading. Open it to install, then allow installs from your browser when Android asks.', 'success');
+      toast('Download started', 'v' + latest.version + ' · ' + name + ' is downloading. Open it to install, then allow installs from your browser when Android asks.', 'success');
       return;
     }
-    window.open(releasesUrl, '_blank', 'noopener');
-    toast('Opening releases', 'No APK is attached to a release yet — check the latest release assets on GitHub.', 'info');
-  } catch (e) {
-    window.open(releasesUrl, '_blank', 'noopener');
+    toast('APK not ready yet', latest
+      ? 'v' + latest.version + ' has no APK attached while its Android build finishes. Try again in a few minutes.'
+      : 'Could not check the latest release. Try again shortly.', 'info');
+  } catch {
+    toast('APK not ready yet', 'Could not check the latest release. Try again shortly.', 'info');
   }
 }
 
@@ -17092,9 +17091,11 @@ async function handleAction(action, el) {
       (async () => {
         if (!getTauriBridge()) { toast('Not available', 'Updates are only available in the installed app.', 'info'); return; }
         try {
-          const info = await detectDesktopUpdate();
-          if (info) showUpdateModal(info);
-          else toast('Up to date', 'You are running the latest version.', 'success');
+          const result = await checkForAppUpdate();
+          if (result.status === 'update') showUpdateModal(result);
+          else if (result.status === 'waiting-apk') toast('APK not ready yet', 'v' + result.version + ' is released but its Android build is still uploading. Try again shortly.', 'info');
+          else if (result.status === 'up-to-date') toast('Up to date', 'You are running the latest version.', 'success');
+          else toast('Update check failed', 'Could not reach the release server. Try again later.', 'error');
         } catch (e) {
           toast('Update check failed', e?.message || 'Could not check for updates.', 'error');
         }
@@ -17905,8 +17906,10 @@ function showLocalWarning() {
 }
 
 async function fetchLatestGitHubRelease() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const res = await fetch('https://api.github.com/repos/BIltonBB/NuVerter/releases/latest');
+    const res = await fetch('https://api.github.com/repos/BIltonBB/NuVerter/releases/latest', { cache: 'no-store', signal: controller.signal });
     if (!res.ok) return null;
     const data = await res.json();
     const version = String(data.tag_name || '').replace(/^v/, '');
@@ -17915,12 +17918,14 @@ async function fetchLatestGitHubRelease() {
     return version ? { version, url, apkUrl: apk?.browser_download_url || '' } : null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 function cmpVersions(a, b) {
-  const pa = String(a || '').split('.').map((n) => Number(n) || 0);
-  const pb = String(b || '').split('.').map((n) => Number(n) || 0);
+  const pa = String(a || '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const pb = String(b || '').split('.').map((n) => Number.parseInt(n, 10) || 0);
   const len = Math.max(pa.length, pb.length);
   for (let i = 0; i < len; i++) {
     const x = pa[i] || 0, y = pb[i] || 0;
@@ -17992,42 +17997,85 @@ async function waitForTauriBridge(maxTries = 100) {
   return null;
 }
 
-// Ask the native updater first, then fall back to the GitHub release API.
-// Returns null when already up to date.
-async function detectDesktopUpdate() {
+// Single source of truth for update checks. Returns a status so callers can
+// tell "up to date" apart from "new release exists but its APK is not attached
+// yet" and "could not check". Only an 'update' result is installable.
+async function checkForAppUpdate() {
   const bridge = await waitForTauriBridge();
-  if (!bridge) return null;
+  if (!bridge) return { status: 'unavailable' };
   const mobile = isMobileRuntime();
+
+  if (mobile) {
+    try {
+      const [installedRaw, latest] = await Promise.all([
+        bridge.inv.call(bridge.bind, 'get_app_version').catch(() => ''),
+        fetchLatestGitHubRelease()
+      ]);
+      const installed = String(installedRaw || window.NV_APP_VERSION || APP_VERSION || '0');
+      if (!latest) return { status: 'unavailable' };
+      if (cmpVersions(latest.version, installed) <= 0) return { status: 'up-to-date' };
+      // The Android CI job runs after the desktop one, so a release can be
+      // visible before its APK asset is uploaded. Never substitute a browser
+      // page or an older release's APK for it.
+      if (!/\.apk(?:[?#]|$)/i.test(latest.apkUrl || '')) {
+        return { status: 'waiting-apk', version: latest.version };
+      }
+      return { status: 'update', version: latest.version, url: latest.apkUrl, bridge };
+    } catch {
+      return { status: 'unavailable' };
+    }
+  }
+
   let newVersion = null;
-  let latestUrl = 'https://github.com/BIltonBB/NuVerter/releases/latest';
+  let nativeChecked = false;
   try {
     const v = await bridge.inv.call(bridge.bind, 'check_update');
+    nativeChecked = true;
     if (v) newVersion = String(v);
   } catch {}
-  if (!newVersion || mobile) {
+  if (!newVersion) {
     try {
-      const installed = await bridge.inv.call(bridge.bind, 'get_app_version');
+      const installedRaw = await bridge.inv.call(bridge.bind, 'get_app_version');
+      const installed = String(installedRaw || window.NV_APP_VERSION || APP_VERSION || '0');
       const latest = await fetchLatestGitHubRelease();
-      if (latest && cmpVersions(latest.version, installed) > 0) {
-        newVersion = latest.version;
-        // Android installs the APK in-app. Never use the release page as the
-        // update target: that opens a browser instead of the system installer.
-        latestUrl = mobile ? (latest.apkUrl || '') : latest.url;
-      }
-    } catch {}
+      if (latest && cmpVersions(latest.version, installed) > 0) newVersion = latest.version;
+      // Both the native updater and the GitHub API unreachable is not the same
+      // as "up to date" — report it so the user sees a failure, not false calm.
+      else if (!latest && !nativeChecked) return { status: 'unavailable' };
+    } catch {
+      if (!nativeChecked) return { status: 'unavailable' };
+    }
   }
-  if (!newVersion) return null;
-  // The Android job can finish after the desktop job, so an update may be
-  // announced before its APK is attached. Wait for it rather than falling back
-  // to GitHub.
-  if (mobile && !/\.apk(?:[?#]|$)/i.test(latestUrl || '')) return null;
-  return { version: newVersion, url: latestUrl, bridge };
+  return newVersion
+    ? { status: 'update', version: newVersion, url: 'https://github.com/BIltonBB/NuVerter/releases/latest', bridge }
+    : { status: 'up-to-date' };
+}
+
+async function detectDesktopUpdate() {
+  const result = await checkForAppUpdate();
+  return result.status === 'update' ? result : null;
 }
 
 async function installDesktopUpdate(info) {
   if (isMobileRuntime()) {
     if (!/\.apk(?:[?#]|$)/i.test(info.url || '')) {
       toast('APK not ready', 'The new APK is not on the release yet. Try again shortly.', 'info');
+      return false;
+    }
+    // Permission first: asking after the download would force a full re-download
+    // on every retry while the user grants "install unknown apps".
+    try {
+      let allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
+      if (!allowed) {
+        await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|request_install_permission');
+        allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
+      }
+      if (!allowed) {
+        toast('Permission needed', 'Allow NuVerter to install unknown apps, then tap Update again.', 'info');
+        return false;
+      }
+    } catch (e) {
+      toast('Install failed', String(e?.message || e || 'Could not check install permission.'), 'error');
       return false;
     }
     let path;
@@ -18042,15 +18090,6 @@ async function installDesktopUpdate(info) {
       return false;
     }
     try {
-      let allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
-      if (!allowed) {
-        await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|request_install_permission');
-        allowed = await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|can_install');
-      }
-      if (!allowed) {
-        toast('Permission needed', 'Allow NuVerter to install unknown apps, then tap Update again.', 'info');
-        return false;
-      }
       await info.bridge.inv.call(info.bridge.bind, 'plugin:android-installer|install', { path });
       return true;
     } catch (e) {
@@ -18059,7 +18098,7 @@ async function installDesktopUpdate(info) {
     }
   }
   try {
-    await info.bridge.inv.call(info.bridge.bind, 'install_update', { url: info.url });
+    await info.bridge.inv.call(info.bridge.bind, 'install_update', { url: info.url, version: info.version });
     return true;
   } catch {
     try { await info.bridge.inv.call(info.bridge.bind, 'open_url', { url: info.url }); } catch {}
@@ -18075,7 +18114,7 @@ function showUpdateModal(info) {
   modal.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.5);backdrop-filter:blur(4px)';
   modal.innerHTML = '<div style="background:var(--surface);border:1px solid var(--border-strong);border-radius:16px;padding:24px;max-width:360px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,.4)">' +
     '<h3 style="margin:0 0 8px;font-size:18px">Update available</h3>' +
-    '<p style="margin:0 0 16px;font-size:13px;color:var(--text-2)">NuVerter ' + info.version + ' is available. ' + (mobile ? 'Download the new APK and open the installer?' : 'Update now?') + '</p>' +
+    '<p style="margin:0 0 16px;font-size:13px;color:var(--text-2)">NuVerter ' + esc(info.version) + ' is available. ' + (mobile ? 'Download the new APK and open the installer?' : 'Update now?') + '</p>' +
     '<div style="display:flex;gap:8px;justify-content:flex-end">' +
     '<button class="btn btn-ghost" id="upd-no">Not now</button>' +
     '<button class="btn btn-primary" id="upd-yes">' + (mobile ? 'Install update' : 'Update') + '</button>' +
@@ -18113,6 +18152,32 @@ function showUpdateModal(info) {
     setTimeout(close, 1500);
   };
 }
+
+let updateRetryTimer = null;
+let updateRetryCount = 0;
+let lastForegroundCheck = 0;
+function scheduleUpdateRetry() {
+  if (updateRetryTimer || updateRetryCount >= 30) return;
+  updateRetryTimer = setTimeout(async () => {
+    updateRetryTimer = null;
+    updateRetryCount++;
+    const result = await checkForAppUpdate().catch(() => ({ status: 'unavailable' }));
+    if (result.status === 'update') showUpdateModal(result);
+    else if (result.status === 'waiting-apk') scheduleUpdateRetry();
+  }, 60000);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (Date.now() - lastForegroundCheck < 30000) return;
+  lastForegroundCheck = Date.now();
+  updateRetryCount = 0;
+  checkForAppUpdate()
+    .then((result) => {
+      if (result.status === 'update') showUpdateModal(result);
+      else if (result.status === 'waiting-apk') scheduleUpdateRetry();
+    })
+    .catch(() => {});
+});
 
 // Idle work is what drains a phone: blurred layers and infinite animations repaint the
 // screen forever. Detect the devices that feel it and switch the decorative layers off.
@@ -18171,12 +18236,12 @@ async function boot() {
       }
     }
   } catch {}
-  // Delayed desktop update check (Tauri global may load after boot)
+  // Delayed update check (Tauri globals can load after boot). If the new APK is
+  // still uploading, keep retrying in the background and when the app resumes.
   setTimeout(async () => {
-    try {
-      const info = await detectDesktopUpdate();
-      if (info) showUpdateModal(info);
-    } catch {}
+    const result = await checkForAppUpdate().catch(() => ({ status: 'unavailable' }));
+    if (result.status === 'update') showUpdateModal(result);
+    else if (result.status === 'waiting-apk') scheduleUpdateRetry();
   }, 3000);
   if (!state.prefs.seenWelcome) {
     state.prefs.seenWelcome = true;

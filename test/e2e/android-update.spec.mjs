@@ -68,3 +68,32 @@ test.describe('Android in-app updates', () => {
     expect(recorded.some((c) => c.cmd === 'install_update'), 'no install attempt').toBe(false);
   });
 });
+
+test('web APK button never downloads an older release while a new one is building', async ({ page }) => {
+  await page.route(/api\.github\.com\/repos\/BIltonBB\/NuVerter\/releases\/latest/, (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ tag_name: 'v1.1.55', html_url: 'https://github.com/BIltonBB/NuVerter/releases/tag/v1.1.55', assets: [] })
+  }));
+  await page.route(/api\.github\.com\/repos\/BIltonBB\/NuVerter\/releases\?per_page=10/, (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify([{ tag_name: 'v1.1.53', assets: [{ name: 'NuVerter_1.1.53_android.apk', browser_download_url: APK_URL }] }])
+  }));
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem('NuVerter-prefs', JSON.stringify({ seenWelcome: true }));
+      localStorage.setItem('NuVerter-launched', '1');
+    } catch {}
+  });
+  await page.goto('/index.html');
+
+  let downloaded = false;
+  let popup = false;
+  page.on('download', () => { downloaded = true; });
+  page.on('popup', () => { popup = true; });
+  await page.evaluate(() => window.openAndroidAppInfo());
+  await expect(page.locator('text=APK not ready yet')).toBeVisible();
+  expect(downloaded, 'no outdated APK download').toBe(false);
+  expect(popup, 'no automatic GitHub page').toBe(false);
+});
